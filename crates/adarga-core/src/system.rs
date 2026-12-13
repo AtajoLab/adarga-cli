@@ -1,0 +1,607 @@
+// SPDX-License-Identifier: Apache-2.0
+//! System abstraction: the engine never touches the filesystem or runs
+//! commands directly. `RealSystem` talks to the host (optionally through a
+//! root prefix for fixtures) and `MockSystem` provides a hermetic in-memory
+//! implementation for unit tests.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::Metadata;
+use std::io;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Result of running a command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl CommandOutput {
+    pub fn success(exit_code: i32) -> Self {
+        Self {
+            exit_code,
+            stdout: String::new(),
+            stderr: String::new(),
+        }
+    }
+
+    pub fn with_stdout(exit_code: i32, stdout: impl Into<String>) -> Self {
+        Self {
+            exit_code,
+            stdout: stdout.into(),
+            stderr: String::new(),
+        }
+    }
+
+    pub fn ok(&self) -> bool {
+        self.exit_code == 0
+    }
+}
+
+/// Owner identity of a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileOwner {
+    pub uid: u32,
+    pub gid: u32,
+    pub user_name: Option<String>,
+    pub group_name: Option<String>,
+}
+
+/// Errors from system operations.
+#[derive(Debug, thiserror::Error)]
+pub enum SystemError {
+    #[error("io: {0}")]
+    Io(#[from] io::Error),
+    #[error("command `{0}` not found in PATH")]
+    CommandNotFound(String),
+    #[error("another adarga process holds the lock: {0}")]
+    LockHeld(String),
+}
+
+/// A held exclusive lock; released on drop.
+pub trait LockHandle: Send + Sync {}
+
+/// The host the engine operates on.
+///
+/// All paths are absolute logical paths (`/etc/...`); implementations
+/// decide how they map to the real filesystem.
+pub trait System {
+    fn read_file(&self, path: &str) -> io::Result<String>;
+    fn write_file(&self, path: &str, content: &str) -> io::Result<()>;
+    fn file_exists(&self, path: &str) -> bool;
+    fn file_mode(&self, path: &str) -> io::Result<u32>;
+    fn set_file_mode(&self, path: &str, mode: u32) -> io::Result<()>;
+    fn file_owner(&self, path: &str) -> Result<FileOwner, SystemError>;
+    fn set_file_owner(&self, path: &str, owner: &str, group: &str) -> Result<(), SystemError>;
+    fn remove_file(&self, path: &str) -> io::Result<()>;
+    fn create_dir_all(&self, path: &str) -> io::Result<()>;
+    fn run_command(&self, argv: &[&str]) -> Result<CommandOutput, SystemError>;
+    fn is_root(&self) -> bool;
+    fn env_var(&self, name: &str) -> Option<String>;
+    fn resolve_user(&self, name: &str) -> Option<u32>;
+    fn resolve_group(&self, name: &str) -> Option<u32>;
+    fn is_container(&self) -> bool;
+    /// Take an exclusive lock; `None` path component errors are reported as
+    /// `SystemError::LockHeld` when another run owns it.
+    fn lock_exclusive(&self, path: &str) -> Result<Box<dyn LockHandle>, SystemError>;
+}
+
+/// Production implementation, optionally rooted at a prefix directory.
+#[derive(Debug, Clone)]
+pub struct RealSystem {
+    root: PathBuf,
+}
+
+impl RealSystem {
+    pub fn new() -> Self {
+        Self {
+            root: PathBuf::from("/"),
+        }
+    }
+
+    /// A system whose `/` is `root` (used by fixtures and tests).
+    pub fn with_root(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    fn resolve(&self, path: &str) -> PathBuf {
+        let relative = path.trim_start_matches('/');
+        if self.root == Path::new("/") {
+            PathBuf::from("/").join(relative)
+        } else {
+            self.root.join(relative)
+        }
+    }
+
+    fn lookup_name(&self, table_path: &str, id: u32) -> Option<String> {
+        let content = self.read_file(table_path).ok()?;
+        for line in content.lines() {
+            let fields: Vec<&str> = line.split(':').collect();
+            if fields.len() >= 3 {
+                if let Ok(found) = fields[2].parse::<u32>() {
+                    if found == id {
+                        return Some(fields[0].to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn lookup_id(&self, table_path: &str, name: &str) -> Option<u32> {
+        let content = self.read_file(table_path).ok()?;
+        for line in content.lines() {
+            let fields: Vec<&str> = line.split(':').collect();
+            if fields.len() >= 3 && fields[0] == name {
+                if let Ok(id) = fields[2].parse::<u32>() {
+                    return Some(id);
+                }
+            }
+        }
+        None
+    }
+}
+
+impl Default for RealSystem {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl System for RealSystem {
+    fn read_file(&self, path: &str) -> io::Result<String> {
+        std::fs::read_to_string(self.resolve(path))
+    }
+
+    fn write_file(&self, path: &str, content: &str) -> io::Result<()> {
+        let resolved = self.resolve(path);
+        if let Some(parent) = resolved.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(resolved, content)
+    }
+
+    fn file_exists(&self, path: &str) -> bool {
+        self.resolve(path).exists()
+    }
+
+    fn file_mode(&self, path: &str) -> io::Result<u32> {
+        let meta: Metadata = std::fs::metadata(self.resolve(path))?;
+        Ok(meta.mode() & 0o7777)
+    }
+
+    fn set_file_mode(&self, path: &str, mode: u32) -> io::Result<()> {
+        let resolved = self.resolve(path);
+        let mut perms = std::fs::metadata(&resolved)?.permissions();
+        perms.set_mode(mode);
+        std::fs::set_permissions(resolved, perms)
+    }
+
+    fn file_owner(&self, path: &str) -> Result<FileOwner, SystemError> {
+        let meta = std::fs::metadata(self.resolve(path))?;
+        let uid = meta.uid();
+        let gid = meta.gid();
+        Ok(FileOwner {
+            uid,
+            gid,
+            user_name: self.lookup_name("/etc/passwd", uid),
+            group_name: self.lookup_name("/etc/group", gid),
+        })
+    }
+
+    fn set_file_owner(&self, path: &str, owner: &str, group: &str) -> Result<(), SystemError> {
+        let uid = self
+            .resolve_user(owner)
+            .ok_or_else(|| SystemError::Io(io::Error::other(format!("unknown user `{owner}`"))))?;
+        let gid = self
+            .resolve_group(group)
+            .ok_or_else(|| SystemError::Io(io::Error::other(format!("unknown group `{group}`"))))?;
+        let resolved = self.resolve(path);
+        let cpath = std::ffi::CString::new(resolved.as_os_str().as_encoded_bytes())
+            .map_err(|e| SystemError::Io(io::Error::other(e)))?;
+        let ret = unsafe { libc::chown(cpath.as_ptr(), uid, gid) };
+        if ret != 0 {
+            return Err(SystemError::Io(io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
+    fn remove_file(&self, path: &str) -> io::Result<()> {
+        std::fs::remove_file(self.resolve(path))
+    }
+
+    fn create_dir_all(&self, path: &str) -> io::Result<()> {
+        std::fs::create_dir_all(self.resolve(path))
+    }
+
+    fn run_command(&self, argv: &[&str]) -> Result<CommandOutput, SystemError> {
+        if argv.is_empty() {
+            return Err(SystemError::Io(io::Error::other("empty argv")));
+        }
+        let output = Command::new(argv[0])
+            .args(&argv[1..])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::NotFound => SystemError::CommandNotFound(argv[0].to_string()),
+                _ => SystemError::Io(e),
+            })?;
+        Ok(CommandOutput {
+            exit_code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+
+    fn is_root(&self) -> bool {
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    fn env_var(&self, name: &str) -> Option<String> {
+        std::env::var(name).ok()
+    }
+
+    fn resolve_user(&self, name: &str) -> Option<u32> {
+        self.lookup_id("/etc/passwd", name)
+    }
+
+    fn resolve_group(&self, name: &str) -> Option<u32> {
+        self.lookup_id("/etc/group", name)
+    }
+
+    fn is_container(&self) -> bool {
+        // Docker and friends leave well-known markers; /proc/1/cgroup also
+        // reveals container runtimes without systemd-detect-virt.
+        if self.file_exists("/.dockerenv") || self.file_exists("/run/.containerenv") {
+            return true;
+        }
+        if let Ok(cgroup) = self.read_file("/proc/1/cgroup") {
+            for marker in ["docker", "containerd", "kubepods", "lxc"] {
+                if cgroup.contains(marker) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn lock_exclusive(&self, path: &str) -> Result<Box<dyn LockHandle>, SystemError> {
+        let resolved = self.resolve(path);
+        if let Some(parent) = resolved.parent() {
+            std::fs::create_dir_all(parent).map_err(SystemError::Io)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&resolved)
+            .map_err(SystemError::Io)?;
+        let fd = std::os::unix::io::AsRawFd::as_raw_fd(&file);
+        let result = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+        if result != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                return Err(SystemError::LockHeld(path.to_string()));
+            }
+            return Err(SystemError::Io(err));
+        }
+        Ok(Box::new(RealLock { _file: file }))
+    }
+}
+
+struct RealLock {
+    _file: std::fs::File,
+}
+
+impl LockHandle for RealLock {}
+
+/// In-memory implementation for unit tests. Files live in a map keyed by
+/// logical absolute paths; commands must be programmed in advance and
+/// unexpected commands fail with `CommandNotFound` like on a real host.
+#[derive(Debug, Default)]
+pub struct MockSystem {
+    pub files: RefCell<HashMap<String, MockFile>>,
+    pub commands: HashMap<Vec<String>, CommandOutput>,
+    pub command_log: RefCell<Vec<Vec<String>>>,
+    pub users: RefCell<HashMap<String, u32>>,
+    pub groups: RefCell<HashMap<String, u32>>,
+    pub env: HashMap<String, String>,
+    pub container: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MockFile {
+    pub content: String,
+    pub mode: u32,
+    pub owner: String,
+    pub group: String,
+}
+
+impl MockFile {
+    pub fn root(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            mode: 0o644,
+            owner: "root".to_string(),
+            group: "root".to_string(),
+        }
+    }
+}
+
+impl MockSystem {
+    pub fn new() -> Self {
+        let mut users = HashMap::new();
+        users.insert("root".to_string(), 0);
+        let mut groups = HashMap::new();
+        groups.insert("root".to_string(), 0);
+        Self {
+            files: RefCell::new(HashMap::new()),
+            commands: HashMap::new(),
+            command_log: RefCell::new(Vec::new()),
+            users: RefCell::new(users),
+            groups: RefCell::new(groups),
+            env: HashMap::new(),
+            container: false,
+        }
+    }
+
+    /// Insert a fixture file with default root ownership and mode 0644.
+    pub fn add_file(&self, path: &str, content: impl Into<String>) -> &Self {
+        self.files
+            .borrow_mut()
+            .insert(path.to_string(), MockFile::root(content));
+        self
+    }
+
+    /// Insert a fixture file with a custom mode.
+    pub fn add_file_mode(&self, path: &str, content: impl Into<String>, mode: u32) -> &Self {
+        self.add_file(path, content);
+        if let Some(file) = self.files.borrow_mut().get_mut(path) {
+            file.mode = mode;
+        }
+        self
+    }
+
+    /// Program a command result for an exact argv.
+    pub fn add_command(&mut self, argv: &[&str], output: CommandOutput) -> &mut Self {
+        self.commands
+            .insert(argv.iter().map(|s| s.to_string()).collect(), output);
+        self
+    }
+
+    /// The commands executed so far, in order.
+    pub fn commands_run(&self) -> Vec<Vec<String>> {
+        self.command_log.borrow().clone()
+    }
+
+    fn next_free_id(map: &HashMap<String, u32>) -> u32 {
+        map.values().copied().max().unwrap_or(0) + 1000
+    }
+}
+
+impl System for MockSystem {
+    fn read_file(&self, path: &str) -> io::Result<String> {
+        self.files
+            .borrow()
+            .get(path)
+            .map(|f| f.content.clone())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, path.to_string()))
+    }
+
+    fn write_file(&self, path: &str, content: &str) -> io::Result<()> {
+        let mut files = self.files.borrow_mut();
+        let entry = files
+            .entry(path.to_string())
+            .or_insert_with(|| MockFile::root(String::new()));
+        entry.content = content.to_string();
+        Ok(())
+    }
+
+    fn file_exists(&self, path: &str) -> bool {
+        self.files.borrow().contains_key(path)
+    }
+
+    fn file_mode(&self, path: &str) -> io::Result<u32> {
+        self.files
+            .borrow()
+            .get(path)
+            .map(|f| f.mode)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, path.to_string()))
+    }
+
+    fn set_file_mode(&self, path: &str, mode: u32) -> io::Result<()> {
+        let mut files = self.files.borrow_mut();
+        let file = files
+            .get_mut(path)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, path.to_string()))?;
+        file.mode = mode;
+        Ok(())
+    }
+
+    fn file_owner(&self, path: &str) -> Result<FileOwner, SystemError> {
+        let files = self.files.borrow();
+        let file = files.get(path).ok_or_else(|| {
+            SystemError::Io(io::Error::new(io::ErrorKind::NotFound, path.to_string()))
+        })?;
+        let users = self.users.borrow();
+        let groups = self.groups.borrow();
+        Ok(FileOwner {
+            uid: users.get(&file.owner).copied().unwrap_or(u32::MAX),
+            gid: groups.get(&file.group).copied().unwrap_or(u32::MAX),
+            user_name: Some(file.owner.clone()),
+            group_name: Some(file.group.clone()),
+        })
+    }
+
+    fn set_file_owner(&self, path: &str, owner: &str, group: &str) -> Result<(), SystemError> {
+        {
+            let mut users = self.users.borrow_mut();
+            if !users.contains_key(owner) {
+                let id = Self::next_free_id(&users);
+                users.insert(owner.to_string(), id);
+            }
+        }
+        {
+            let mut groups = self.groups.borrow_mut();
+            if !groups.contains_key(group) {
+                let id = Self::next_free_id(&groups);
+                groups.insert(group.to_string(), id);
+            }
+        }
+        let mut files = self.files.borrow_mut();
+        let file = files.get_mut(path).ok_or_else(|| {
+            SystemError::Io(io::Error::new(io::ErrorKind::NotFound, path.to_string()))
+        })?;
+        file.owner = owner.to_string();
+        file.group = group.to_string();
+        Ok(())
+    }
+
+    fn remove_file(&self, path: &str) -> io::Result<()> {
+        self.files
+            .borrow_mut()
+            .remove(path)
+            .map(|_| ())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, path.to_string()))
+    }
+
+    fn create_dir_all(&self, _path: &str) -> io::Result<()> {
+        // In-memory filesystem: directories are implicit.
+        Ok(())
+    }
+
+    fn run_command(&self, argv: &[&str]) -> Result<CommandOutput, SystemError> {
+        let key: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        self.command_log.borrow_mut().push(key.clone());
+        self.commands.get(&key).cloned().ok_or_else(|| {
+            SystemError::CommandNotFound(argv.first().copied().unwrap_or_default().to_string())
+        })
+    }
+
+    fn is_root(&self) -> bool {
+        true
+    }
+
+    fn env_var(&self, name: &str) -> Option<String> {
+        self.env.get(name).cloned()
+    }
+
+    fn resolve_user(&self, name: &str) -> Option<u32> {
+        self.users.borrow().get(name).copied()
+    }
+
+    fn resolve_group(&self, name: &str) -> Option<u32> {
+        self.groups.borrow().get(name).copied()
+    }
+
+    fn is_container(&self) -> bool {
+        self.container
+    }
+
+    fn lock_exclusive(&self, _path: &str) -> Result<Box<dyn LockHandle>, SystemError> {
+        Ok(Box::new(NoopLock))
+    }
+}
+
+struct NoopLock;
+
+impl LockHandle for NoopLock {}
+
+/// Flatten a nested parameter table into dotted keys for diagnostics.
+pub fn flatten_table(table: &BTreeMap<String, toml::Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    fn walk(prefix: &str, value: &toml::Value, out: &mut Vec<String>) {
+        match value {
+            toml::Value::Table(t) => {
+                for (k, v) in t {
+                    let next = if prefix.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{prefix}.{k}")
+                    };
+                    walk(&next, v, out);
+                }
+            }
+            other => out.push(format!("{prefix} = {other}")),
+        }
+    }
+    for (k, v) in table {
+        walk(k, v, &mut out);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mock_file_roundtrip_and_modes() {
+        let system = MockSystem::new();
+        system.add_file_mode("/etc/ssh/sshd_config", "Port 22\n", 0o600);
+        assert!(system.file_exists("/etc/ssh/sshd_config"));
+        assert_eq!(system.file_mode("/etc/ssh/sshd_config").unwrap(), 0o600);
+        assert_eq!(
+            system.read_file("/etc/ssh/sshd_config").unwrap(),
+            "Port 22\n"
+        );
+        assert_eq!(
+            system
+                .file_owner("/etc/ssh/sshd_config")
+                .unwrap()
+                .user_name
+                .unwrap(),
+            "root"
+        );
+
+        system.write_file("/etc/new.conf", "x\n").unwrap();
+        assert_eq!(system.read_file("/etc/new.conf").unwrap(), "x\n");
+
+        system.set_file_mode("/etc/new.conf", 0o640).unwrap();
+        assert_eq!(system.file_mode("/etc/new.conf").unwrap(), 0o640);
+
+        system
+            .set_file_owner("/etc/new.conf", "shadow", "shadow")
+            .unwrap();
+        let owner = system.file_owner("/etc/new.conf").unwrap();
+        assert_eq!(owner.user_name.unwrap(), "shadow");
+        assert!(owner.uid != 0);
+
+        assert!(system.read_file("/etc/missing").is_err());
+        assert!(!system.file_exists("/etc/missing"));
+    }
+
+    #[test]
+    fn mock_commands_require_programming() {
+        let mut system = MockSystem::new();
+        system.add_command(
+            &["ufw", "status"],
+            CommandOutput::with_stdout(0, "Status: active\n"),
+        );
+        let out = system.run_command(&["ufw", "status"]).unwrap();
+        assert!(out.ok());
+        assert!(out.stdout.contains("active"));
+
+        // Unprogrammed commands behave like missing binaries on a host.
+        let err = system.run_command(&["ufw", "reload"]).unwrap_err();
+        assert!(matches!(err, SystemError::CommandNotFound(_)));
+        assert_eq!(system.commands_run()[0], vec!["ufw", "status"]);
+    }
+
+    #[test]
+    fn real_system_resolves_paths_under_root_prefix() {
+        let dir = std::env::temp_dir().join(format!("adarga-sys-{}", std::process::id()));
+        let system = RealSystem::with_root(&dir);
+        system
+            .write_file("/etc/adarga/config.toml", "x = 1\n")
+            .unwrap();
+        let on_disk = std::fs::read_to_string(dir.join("etc/adarga/config.toml")).unwrap();
+        assert_eq!(on_disk, "x = 1\n");
+        assert!(system.file_exists("/etc/adarga/config.toml"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

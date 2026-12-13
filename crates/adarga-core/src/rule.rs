@@ -119,22 +119,17 @@ pub enum Check {
 }
 
 /// Pass criteria for a `Check::Command`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CommandExpect {
     /// Exit status 0 (default; written as `expect = { type = "exit_zero" }`
     /// or simply omitted).
+    #[default]
     ExitZero,
     /// Exit status 0 and stdout contains every pattern.
     OutputContains { patterns: Vec<String> },
     /// Exit status 0 and stdout does not contain `pattern`.
     OutputLacks { pattern: String },
-}
-
-impl Default for CommandExpect {
-    fn default() -> Self {
-        CommandExpect::ExitZero
-    }
 }
 
 /// Idempotent remediation action.
@@ -322,7 +317,10 @@ impl Rule {
             return Err(RuleError::new(&self.id, "description must not be empty"));
         }
         if self.audit.checks.is_empty() {
-            return Err(RuleError::new(&self.id, "audit must have at least one check"));
+            return Err(RuleError::new(
+                &self.id,
+                "audit must have at least one check",
+            ));
         }
         for check in &self.audit.checks {
             if let Check::FileMode { mode, .. } = check {
@@ -331,7 +329,10 @@ impl Rule {
         }
         if let Some(apply) = &self.apply {
             if apply.actions.is_empty() {
-                return Err(RuleError::new(&self.id, "apply must have at least one action"));
+                return Err(RuleError::new(
+                    &self.id,
+                    "apply must have at least one action",
+                ));
             }
             for action in &apply.actions {
                 self.validate_action(action)?;
@@ -339,7 +340,10 @@ impl Rule {
         }
         if let Some(verify) = &self.verify {
             if verify.checks.is_empty() {
-                return Err(RuleError::new(&self.id, "verify must have at least one check"));
+                return Err(RuleError::new(
+                    &self.id,
+                    "verify must have at least one check",
+                ));
             }
         }
         if let Some(rollback) = &self.rollback {
@@ -356,7 +360,10 @@ impl Rule {
                 validate_mode(&self.id, mode)?;
                 if let Some(v) = validate {
                     if v.command.is_empty() {
-                        return Err(RuleError::new(&self.id, "validate command must not be empty"));
+                        return Err(RuleError::new(
+                            &self.id,
+                            "validate command must not be empty",
+                        ));
                     }
                     if !v.command.iter().any(|part| part.contains("{path}"))
                         && v.mode == ValidateMode::Before
@@ -374,10 +381,11 @@ impl Rule {
                     return Err(RuleError::new(&self.id, "command argv must not be empty"));
                 }
             }
-            Action::InstallPackages { names, .. } => {
-                if names.is_empty() {
-                    return Err(RuleError::new(&self.id, "install_packages names must not be empty"));
-                }
+            Action::InstallPackages { names, .. } if names.is_empty() => {
+                return Err(RuleError::new(
+                    &self.id,
+                    "install_packages names must not be empty",
+                ));
             }
             _ => {}
         }
@@ -562,7 +570,13 @@ type = "swap_report"
 
     #[test]
     fn rejects_invalid_id() {
-        for bad in ["SSH", "ssh", "Ssh.Hardening", "ssh..hardening", "ssh.hardening!"] {
+        for bad in [
+            "SSH",
+            "ssh",
+            "Ssh.Hardening",
+            "ssh..hardening",
+            "ssh.hardening!",
+        ] {
             let source = FULL_RULE.replace("ssh.hardening", bad);
             assert!(Rule::from_toml_str(&source).is_err(), "id `{bad}` accepted");
         }
@@ -656,7 +670,9 @@ validate = { command = ["visudo", "-cf", "{path}"], mode = "before" }
         let actions = &rule.apply.unwrap().actions;
         // The sudoers write_file replaced the command action at index 1.
         match &actions[1] {
-            Action::WriteFile { validate: Some(v), .. } => {
+            Action::WriteFile {
+                validate: Some(v), ..
+            } => {
                 assert_eq!(v.command, vec!["visudo", "-cf", "{path}"]);
                 assert_eq!(v.mode, ValidateMode::Before);
             }
@@ -679,13 +695,12 @@ argv = ["ufw", "status"]
         assert!(matches!(
             Rule::from_toml_str(base).unwrap().audit.checks[0],
             Check::Command {
-                expect: CommandExpect::ExitZero {},
+                expect: CommandExpect::ExitZero,
                 ..
             }
         ));
-        let contains = format!(
-            "{base}expect = {{ type = \"output_contains\", patterns = [\"active\"] }}\n"
-        );
+        let contains =
+            format!("{base}expect = {{ type = \"output_contains\", patterns = [\"active\"] }}\n");
         assert!(matches!(
             Rule::from_toml_str(&contains).unwrap().audit.checks[0],
             Check::Command {
