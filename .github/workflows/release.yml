@@ -55,7 +55,7 @@ jobs:
           rustup toolchain install "$(awk -F'"' '/^channel/{print $2}' rust-toolchain.toml)"
           rustup default "$(awk -F'"' '/^channel/{print $2}' rust-toolchain.toml)"
           rustup target add ${{ matrix.target }}
-          sudo apt-get update && sudo apt-get install -y musl-tools
+          sudo apt-get update && sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu
       - name: Build static release binary
         run: cargo build --release --target ${{ matrix.target }}
         env:
