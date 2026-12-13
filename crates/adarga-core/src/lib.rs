@@ -5,6 +5,7 @@ pub mod config;
 pub mod engine;
 pub mod journal;
 pub mod render;
+pub mod report;
 pub mod rule;
 pub mod system;
 
@@ -20,6 +21,7 @@ pub use journal::{
     RuleRecord, RuleStatus, RunRecord, ServiceOp,
 };
 pub use render::{render, render_when, RenderError};
+pub use report::{count_statuses, html_escape, render_run, ReportError, StatusCounts};
 pub use rule::{
     Action, Apply, Audit, Check, CommandExpect, FailurePolicy, Packages, Refs, Rule, RuleError,
     Severity, Validate, ValidateMode, RULE_SCHEMA_VERSION,
