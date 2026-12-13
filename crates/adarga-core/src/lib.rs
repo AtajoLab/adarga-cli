@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: Apache-2.0
+//! adarga-core: the rule engine behind the `adarga` hardening CLI.
+
+pub mod config;
+pub mod engine;
+pub mod journal;
+pub mod protected;
+pub mod render;
+pub mod report;
+pub mod rule;
+pub mod system;
+
+pub use config::{
+    deep_merge, load_config_table, resolve_params, ConfigError, Profile, ResolvedProfile,
+};
+pub use engine::{
+    apply, audit, selected_rule_ids, ApplyOptions, ApplyOutcome, AuditOutcome, EngineError,
+    SnapshotKind,
+};
+pub use journal::{
+    is_rolled_back, latest_run_dir, list_runs, load_manifest, mark_rolled_back, new_run_id,
+    register_run, rollback, run_dir, save_manifest, CheckEvidence, CommandEvidence, FileBackup,
+    JournalError, RollbackOutcome, RuleRecord, RuleStatus, RunRecord, ServiceOp,
+};
+pub use render::{render, render_when, RenderError};
+pub use report::{count_statuses, html_escape, render_run, ReportError, StatusCounts};
+pub use rule::{
+    Action, Apply, Audit, Check, CommandExpect, FailurePolicy, Packages, Refs, Rule, RuleError,
+    Severity, Validate, ValidateMode, RULE_SCHEMA_VERSION,
+};
+pub use system::{
+    CommandOutput, FileOwner, LockHandle, MockFile, MockSystem, RealSystem, System, SystemError,
+};

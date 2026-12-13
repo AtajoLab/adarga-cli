@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain (pinned by rust-toolchain.toml)
+        run: |
+          rustup toolchain install "$(awk -F'"' '/^channel/{print $2}' rust-toolchain.toml)"
+          rustup component add rustfmt clippy
+          rustup default "$(awk -F'"' '/^channel/{print $2}' rust-toolchain.toml)"
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --all-features
+      - name: Docker integration run
+        if: runner.os == 'Linux'
+        run: tests/integration/run.sh
+        env:
+          ADARGA_SKIP_DOCKER: ""

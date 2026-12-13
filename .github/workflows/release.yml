@@ -1,0 +1,125 @@
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  # Documented workaround for the GITHUB_TOKEN tag-trigger limitation:
+  # a release-please-created tag does not start other workflows, so this
+  # can be run manually for such a tag (workflow_dispatch input = tag).
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release (e.g. v0.1.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  IMAGE: ghcr.io/atajolab/adarga-cli
+
+jobs:
+  resolve-tag:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag || '' }}
+        run: |
+          # Values reach the shell through env:, never by direct
+          # expression interpolation (script-injection hardening).
+          if [ -n "$INPUT_TAG" ]; then
+            echo "tag=$INPUT_TAG" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: resolve-tag
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            deb_arch: amd64
+          - target: aarch64-unknown-linux-musl
+            deb_arch: arm64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain with musl target and cross tools
+        run: |
+          rustup toolchain install "$(awk -F'"' '/^channel/{print $2}' rust-toolchain.toml)"
+          rustup default "$(awk -F'"' '/^channel/{print $2}' rust-toolchain.toml)"
+          rustup target add ${{ matrix.target }}
+          sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build static release binary
+        run: cargo build --release --target ${{ matrix.target }}
+        env:
+          # aarch64 musl builds need a C cross-compiler for the libc crate.
+          CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+      - name: Prepare artifacts
+        run: |
+          VERSION="${{ needs.resolve-tag.outputs.tag }}"
+          VERSION="${VERSION#v}"
+          install -D target/${{ matrix.target }}/release/adarga "adarga-${{ matrix.target }}"
+          tests/packaging/build-deb.sh \
+            "target/${{ matrix.target }}/release/adarga" \
+            "$VERSION" \
+            "${{ matrix.deb_arch }}"
+      - name: Attach binary and .deb to the GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2.3.4
+        with:
+          tag_name: ${{ needs.resolve-tag.outputs.tag }}
+          files: |
+            adarga-${{ matrix.target }}
+            adarga_*_${{ matrix.deb_arch }}.deb
+
+  release-assets:
+    needs: [resolve-tag, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release assets and publish SHA256SUMS
+        run: |
+          TAG="${{ needs.resolve-tag.outputs.tag }}"
+          mkdir sums
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir sums
+          cd sums
+          sha256sum adarga-* > SHA256SUMS
+          gh release upload "$TAG" SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  container:
+    needs: [resolve-tag, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Log in to the Container registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9  # v3.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Download the x86_64 binary
+        run: |
+          TAG="${{ needs.resolve-tag.outputs.tag }}"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "adarga-x86_64-unknown-linux-musl" --dir image
+          chmod 0755 image/adarga-x86_64-unknown-linux-musl
+          cp .github/workflows/image/Dockerfile image/Dockerfile
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Build and push the container image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6.18.0
+        with:
+          context: image
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ needs.resolve-tag.outputs.tag }}
+            ${{ env.IMAGE }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/atajolab/adarga-cli

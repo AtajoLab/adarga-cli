@@ -1,0 +1,46 @@
+schema = 1
+id = "banner.legal"
+title = "Legal warning banner (/etc/issue, /etc/issue.net)"
+description = "Writes a neutral unauthorized-access warning to /etc/issue and /etc/issue.net. The text is configurable with [banner] text in /etc/adarga/config.toml. The same file is referenced by the sshd Banner directive of rule ssh.hardening. Addresses CIS Ubuntu 24.04 control 1.6.2 (banner_etc_issue_cis)."
+severity = "low"
+requires_root = true
+safe_in_container = true
+rollback_supported = true
+rollback = "Restores the previous /etc/issue and /etc/issue.net from the run journal."
+platform = "Ubuntu 22.04 / 24.04 / 26.04"
+
+[refs]
+ens = "op.acc.2"
+cis = "banner_etc_issue_cis"
+ccn_stic = ""
+
+[params]
+
+[params.banner]
+text = "Unauthorized access to this system is prohibited. All activity may be monitored and reported."
+
+[[audit.checks]]
+type = "file_contains"
+path = "/etc/issue"
+all = ["{{ banner.text }}"]
+
+[[audit.checks]]
+type = "file_contains"
+path = "/etc/issue.net"
+all = ["{{ banner.text }}"]
+
+[[apply.actions]]
+type = "write_file"
+path = "/etc/issue"
+mode = "0644"
+content = """Managed by adarga (rule banner.legal).
+{{ banner.text }}
+"""
+
+[[apply.actions]]
+type = "write_file"
+path = "/etc/issue.net"
+mode = "0644"
+content = """Managed by adarga (rule banner.legal).
+{{ banner.text }}
+"""

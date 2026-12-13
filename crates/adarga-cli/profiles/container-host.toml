@@ -1,0 +1,28 @@
+# Container-host profile: extends `base` with Docker/Dokploy-friendly
+# options. Server-specific values (allowed ports, trusted interface, admin
+# users, NTP servers) still come from /etc/adarga/config.toml; set
+# [firewall] trusted_interface = "docker0" (or your bridge) there to allow
+# traffic on the container interface.
+name = "container-host"
+extends = "base"
+
+# Keep ip_forward enabled: containers need routing.
+[rule_params."sysctl.hardening".sysctl]
+ip_forward_off = false
+
+# Keep squashfs loaded: snap-packaged container tooling requires it.
+[rule_params."kernel.disable_unused_modules".modules]
+list = [
+    "usb-storage",
+    "cramfs",
+    "freevxfs",
+    "jffs2",
+    "hfs",
+    "hfsplus",
+    "udf",
+    "dccp",
+    "sctp",
+    "rds",
+    "tipc",
+    "firewire-core",
+]

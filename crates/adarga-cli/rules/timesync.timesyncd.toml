@@ -1,0 +1,51 @@
+schema = 1
+id = "timesync.timesyncd"
+title = "Time synchronisation (systemd-timesyncd)"
+description = "Writes /etc/systemd/timesyncd.conf.d/99-adarga.conf with the configured NTP servers ([timesync] servers in the config, default ntp.ubuntu.com) and enables systemd-timesyncd, so log timestamps are trustworthy for ENS activity-record evidence."
+severity = "medium"
+requires_root = true
+safe_in_container = false
+rollback_supported = true
+rollback = "Restores the previous timesyncd configuration drop-in (or removes it) from the run journal."
+platform = "Ubuntu 22.04 / 24.04 / 26.04"
+
+[refs]
+ens = "op.exp.8"
+cis = "service_timesyncd_configured"
+ccn_stic = ""
+
+[params]
+
+[params.timesync]
+servers = ["ntp.ubuntu.com"]
+
+[[audit.checks]]
+type = "file_contains"
+path = "/etc/systemd/timesyncd.conf.d/99-adarga.conf"
+all = ["NTP={{ timesync.servers | join(' ') }}"]
+
+[[audit.checks]]
+type = "service_active"
+name = "systemd-timesyncd"
+
+[[audit.checks]]
+type = "service_enabled"
+name = "systemd-timesyncd"
+
+[[apply.actions]]
+type = "write_file"
+path = "/etc/systemd/timesyncd.conf.d/99-adarga.conf"
+mode = "0644"
+content = """# Managed by adarga (rule timesync.timesyncd)
+[Time]
+NTP={{ timesync.servers | join(' ') }}
+FallbackNTP=ntp.ubuntu.com
+"""
+
+[[apply.actions]]
+type = "enable_service"
+name = "systemd-timesyncd"
+
+[[apply.actions]]
+type = "restart_service"
+name = "systemd-timesyncd"
