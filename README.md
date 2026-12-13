@@ -16,8 +16,17 @@ adarga report --out report.html
 
 ## Install and run
 
+The installer is published with every release and installs the latest
+published version, verifying its SHA-256 before installing:
+
 ```sh
-curl -fsSL https://raw.githubusercontent.com/AtajoLab/adarga-cli/main/install.sh | sudo sh
+curl -fsSL https://github.com/AtajoLab/adarga-cli/releases/latest/download/install.sh | sudo sh
+```
+
+To install a specific version instead, use that release's installer:
+
+```sh
+curl -fsSL https://github.com/AtajoLab/adarga-cli/releases/download/v0.1.1/install.sh | sudo sh
 ```
 
 Or build from source:
