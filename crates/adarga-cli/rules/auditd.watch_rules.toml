@@ -77,8 +77,19 @@ content = """# Managed by adarga (rule auditd.watch_rules)
 [[apply.actions]]
 type = "command"
 argv = ["augenrules", "--load"]
-failure = "warn"
 
 [[apply.actions]]
 type = "enable_service"
 name = "auditd"
+
+[[verify.checks]]
+type = "file_contains"
+path = "/etc/audit/rules.d/99-adarga.rules"
+all = ["-w /etc/passwd -p wa -k identity"]
+
+# The rules must be loaded into the running kernel, not only on disk:
+# a failed `augenrules --load` now fails the rule outright.
+[[verify.checks]]
+type = "command"
+argv = ["auditctl", "-l"]
+expect = { type = "output_contains", patterns = ["-w /etc/passwd"] }

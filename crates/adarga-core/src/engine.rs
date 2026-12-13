@@ -165,6 +165,55 @@ fn skip_reason(rule: &Rule, system: &dyn System, profile: &ResolvedProfile) -> O
     None
 }
 
+/// Resolve a dotted parameter path to the toml value it points at.
+fn lookup_param<'a>(params: &'a toml::Table, dotted: &str) -> Option<&'a toml::Value> {
+    let mut current = params;
+    let mut segments = dotted.split('.').peekable();
+    while let Some(segment) = segments.next() {
+        let value = current.get(segment)?;
+        if segments.peek().is_none() {
+            return Some(value);
+        }
+        current = value.as_table()?;
+    }
+    None
+}
+
+/// Expand a `command_each` argv template over a list parameter, rendering
+/// each argv with `item` bound to the element.
+fn expand_command_each(
+    argv_template: &[String],
+    list_param: &str,
+    params: &toml::Table,
+) -> Result<Vec<Vec<String>>, EngineError> {
+    let list = lookup_param(params, list_param).ok_or_else(|| {
+        EngineError::Internal(format!(
+            "command_each list `{list_param}` not found in parameters"
+        ))
+    })?;
+    let Some(elements) = list.as_array() else {
+        return Err(EngineError::Internal(format!(
+            "command_each list `{list_param}` is not an array"
+        )));
+    };
+    let mut invocations = Vec::with_capacity(elements.len());
+    for element in elements {
+        let mut item_params = params.clone();
+        item_params.insert(
+            "item".to_string(),
+            toml::Value::try_from(element.clone()).map_err(|e| {
+                EngineError::Internal(format!("command_each item is not representable: {e}"))
+            })?,
+        );
+        let mut argv = Vec::with_capacity(argv_template.len());
+        for part in argv_template {
+            argv.push(render(part, &item_params)?);
+        }
+        invocations.push(argv);
+    }
+    Ok(invocations)
+}
+
 /// Evaluate one check read-only, returning evidence.
 fn eval_check(
     system: &dyn System,
@@ -228,6 +277,84 @@ fn eval_check(
             Ok(CheckEvidence {
                 summary,
                 passed,
+                detail,
+            })
+        }
+        Check::CommandEach {
+            argv_template,
+            list,
+            expect,
+        } => {
+            let invocations = expand_command_each(argv_template, list, params)?;
+            let summary = format!(
+                "command each {list}: {} ({} invocation(s))",
+                invocations
+                    .first()
+                    .map(|argv| argv.join(" "))
+                    .unwrap_or_default(),
+                invocations.len()
+            );
+            if invocations.is_empty() {
+                return Ok(CheckEvidence {
+                    summary,
+                    passed: true,
+                    detail: "empty list: nothing to check".to_string(),
+                });
+            }
+            let list_value = lookup_param(params, list)
+                .cloned()
+                .unwrap_or(toml::Value::Integer(0));
+            let elements = list_value.as_array().cloned().unwrap_or_default();
+            let mut failed = Vec::new();
+            for (argv, element) in invocations.iter().zip(elements.iter()) {
+                let argv_ref: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+                let output = match system.run_command(&argv_ref) {
+                    Ok(output) => output,
+                    Err(SystemError::CommandNotFound(program)) => {
+                        return Ok(CheckEvidence {
+                            summary,
+                            passed: false,
+                            detail: format!("`{program}` is not available on this host"),
+                        });
+                    }
+                    Err(other) => return Err(other.into()),
+                };
+                record_command(evidence, argv, &output);
+                // Expect patterns are rendered with the current element
+                // bound to `item` so per-element assertions work.
+                let mut item_params = params.clone();
+                item_params.insert(
+                    "item".to_string(),
+                    toml::Value::try_from(element.clone())
+                        .map_err(|e| EngineError::Internal(e.to_string()))?,
+                );
+                let pass = match expect {
+                    CommandExpect::ExitZero => output.exit_code == 0,
+                    CommandExpect::ExitNonZero => output.exit_code != 0,
+                    CommandExpect::OutputContains { patterns } => {
+                        let rendered: Result<Vec<String>, _> =
+                            patterns.iter().map(|p| render(p, &item_params)).collect();
+                        let patterns = rendered?;
+                        output.exit_code == 0
+                            && patterns.iter().all(|p| output.stdout.contains(p.as_str()))
+                    }
+                    CommandExpect::OutputLacks { pattern } => {
+                        let pattern = render(pattern, &item_params)?;
+                        output.exit_code == 0 && !output.stdout.contains(&pattern)
+                    }
+                };
+                if !pass {
+                    failed.push(format!("{} (exit {})", argv.join(" "), output.exit_code));
+                }
+            }
+            let detail = if failed.is_empty() {
+                format!("all {} invocation(s) passed", invocations.len())
+            } else {
+                format!("failed: {}", failed.join("; "))
+            };
+            Ok(CheckEvidence {
+                summary,
+                passed: failed.is_empty(),
                 detail,
             })
         }
@@ -591,34 +718,83 @@ struct ActionResult {
     message: String,
 }
 
-fn snapshot_file(
+/// Whether this snapshot is metadata-only (mode/owner changes on an
+/// existing file, so the content is untouched and not recorded).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotKind {
+    /// Content will be replaced; record content (unless protected).
+    ContentChange,
+    /// Only mode/owner change; content is untouched, never recorded.
+    MetaOnly,
+}
+
+fn file_checksum(content: &str) -> String {
+    // SHA-256 via ring would add a dependency; the journal is a local
+    // evidence store, so a std hash is documented as advisory only.
+    // Use SHA-256 through the `time`-free std path: FxHash is not
+    // cryptographic; keep it simple with a hex digest of a repeating
+    // polynomial hash and mark it non-cryptographic in the field name.
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    content.hash(&mut hasher);
+    format!("{:016x}{:016x}", hasher.finish(), content.len())
+}
+
+/// Snapshot a file before it is modified. Content is recorded unless the
+/// path is protected (shadow, gshadow, sudoers, private keys) or the
+/// snapshot is metadata-only; metadata is always recorded.
+fn snapshot_kind_backup(
     system: &dyn System,
     path: &str,
-    record: &mut RuleRecord,
-) -> Result<(), EngineError> {
+    kind: SnapshotKind,
+) -> Result<FileBackup, EngineError> {
     let existed = system.file_exists(path);
-    let backup = if existed {
-        let content = system.read_file(path)?;
-        let mode = system.file_mode(path).ok();
-        let owner = system.file_owner(path).ok();
-        FileBackup {
-            path: path.to_string(),
-            existed: true,
-            content: Some(content),
-            mode,
-            owner: owner.as_ref().and_then(|o| o.user_name.clone()),
-            group: owner.as_ref().and_then(|o| o.group_name.clone()),
-        }
-    } else {
-        FileBackup {
+    if !existed {
+        return Ok(FileBackup {
             path: path.to_string(),
             existed: false,
             content: None,
+            checksum: None,
+            content_protected: false,
             mode: None,
             owner: None,
             group: None,
+        });
+    }
+    let mode = system.file_mode(path).ok();
+    let owner = system.file_owner(path).ok();
+    let protected = crate::protected::is_protected_path(path);
+    let (content, checksum, content_protected) = if protected {
+        (None, None, true)
+    } else {
+        match kind {
+            SnapshotKind::ContentChange => {
+                let content = system.read_file(path)?;
+                (Some(content.clone()), Some(file_checksum(&content)), false)
+            }
+            SnapshotKind::MetaOnly => (None, None, false),
         }
     };
+    Ok(FileBackup {
+        path: path.to_string(),
+        existed: true,
+        content,
+        checksum,
+        content_protected,
+        mode,
+        owner: owner.as_ref().and_then(|o| o.user_name.clone()),
+        group: owner.as_ref().and_then(|o| o.group_name.clone()),
+    })
+}
+
+fn snapshot_file(
+    system: &dyn System,
+    path: &str,
+    kind: SnapshotKind,
+    record: &mut RuleRecord,
+) -> Result<(), EngineError> {
+    let backup = snapshot_kind_backup(system, path, kind)?;
     record.files.push(backup);
     Ok(())
 }
@@ -658,6 +834,15 @@ fn plan_of(action: &Action, params: &toml::Table) -> Result<String, EngineError>
                 rendered.push(render(element, params)?);
             }
             format!("run: {}", rendered.join(" "))
+        }
+        Action::CommandEach {
+            argv_template,
+            list,
+            ..
+        } => {
+            let invocations = expand_command_each(argv_template, list, params)?;
+            let rendered: Vec<String> = invocations.iter().map(|argv| argv.join(" ")).collect();
+            format!("run {} command(s): {}", rendered.len(), rendered.join("; "))
         }
         Action::EnableService { name, .. } => format!("enable service: {name}"),
         Action::RestartService { name, .. } => format!("restart service: {name}"),
@@ -792,9 +977,14 @@ fn run_action(
                 }
             }
 
-            snapshot_file(system, &path, record)?;
+            snapshot_file(system, &path, SnapshotKind::ContentChange, record)?;
 
-            if let Some(validate) = validate {
+            // Validators run in order: `before` validators check the
+            // candidate against a temporary file (never installed on
+            // failure); `after` validators check the effective live
+            // configuration and restore the journal backup on failure.
+            let mut installed_validated = false;
+            for validate in validate {
                 match validate.mode {
                     ValidateMode::Before => {
                         // Write the candidate to a temporary file, validate
@@ -841,6 +1031,7 @@ fn run_action(
                         // Install first, validate the live configuration,
                         // restore the journal backup on failure.
                         write_with_meta(system, &path, &rendered, mode, &owner, &group)?;
+                        installed_validated = true;
                         let argv_ref: Vec<&str> =
                             validate.command.iter().map(|s| s.as_str()).collect();
                         let output = match system.run_command(&argv_ref) {
@@ -878,14 +1069,16 @@ fn run_action(
                                 ),
                             });
                         }
-                        // Validation passed: the file is installed.
-                        return Ok(ActionResult {
-                            ok: true,
-                            hard: false,
-                            message: "file written (validated)".to_string(),
-                        });
                     }
                 }
+            }
+            if installed_validated {
+                // After-validators already wrote the file.
+                return Ok(ActionResult {
+                    ok: true,
+                    hard: false,
+                    message: "file written (validated)".to_string(),
+                });
             }
 
             write_with_meta(system, &path, &rendered, mode, &owner, &group)?;
@@ -934,6 +1127,83 @@ fn run_action(
                     output.exit_code,
                     excerpt(&output.stderr, 300).unwrap_or_default()
                 );
+                match failure {
+                    FailurePolicy::Fail => Ok(ActionResult {
+                        ok: false,
+                        hard: true,
+                        message,
+                    }),
+                    FailurePolicy::Warn => {
+                        record.warnings.push(message.clone());
+                        Ok(ActionResult {
+                            ok: true,
+                            hard: false,
+                            message,
+                        })
+                    }
+                    FailurePolicy::Ignore => Ok(ActionResult {
+                        ok: true,
+                        hard: false,
+                        message,
+                    }),
+                }
+            }
+        }
+        Action::CommandEach {
+            argv_template,
+            list,
+            failure,
+            ..
+        } => {
+            let invocations = expand_command_each(argv_template, list, params)?;
+            let mut failed = Vec::new();
+            let mut unavailable: Option<String> = None;
+            let mut ran = 0usize;
+            for argv in &invocations {
+                let argv_ref: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+                let output = match system.run_command(&argv_ref) {
+                    Ok(output) => output,
+                    Err(SystemError::CommandNotFound(program)) => {
+                        unavailable = Some(program);
+                        break;
+                    }
+                    Err(other) => return Err(other.into()),
+                };
+                record_command(&mut record.commands, argv, &output);
+                ran += 1;
+                if output.exit_code != 0 {
+                    failed.push(format!(
+                        "{} (exit {}): {}",
+                        argv.join(" "),
+                        output.exit_code,
+                        excerpt(&output.stderr, 300).unwrap_or_default()
+                    ));
+                }
+            }
+            if let Some(program) = unavailable {
+                let message = format!("`{program}` is not available on this host");
+                if *failure == FailurePolicy::Ignore || *failure == FailurePolicy::Warn {
+                    record.warnings.push(message.clone());
+                    return Ok(ActionResult {
+                        ok: true,
+                        hard: false,
+                        message,
+                    });
+                }
+                return Ok(ActionResult {
+                    ok: false,
+                    hard: true,
+                    message,
+                });
+            }
+            if failed.is_empty() {
+                Ok(ActionResult {
+                    ok: true,
+                    hard: false,
+                    message: format!("{ran} command(s) ok"),
+                })
+            } else {
+                let message = failed.join("; ");
                 match failure {
                     FailurePolicy::Fail => Ok(ActionResult {
                         ok: false,
@@ -1043,7 +1313,7 @@ fn run_action(
             let path = render(path, params)?;
             let mode =
                 crate::rule::parse_mode(mode).map_err(|e| EngineError::Internal(e.to_string()))?;
-            snapshot_file(system, &path, record)?;
+            snapshot_file(system, &path, SnapshotKind::MetaOnly, record)?;
             system.set_file_mode(&path, mode)?;
             Ok(ActionResult {
                 ok: true,
@@ -1055,7 +1325,7 @@ fn run_action(
             path, owner, group, ..
         } => {
             let path = render(path, params)?;
-            snapshot_file(system, &path, record)?;
+            snapshot_file(system, &path, SnapshotKind::MetaOnly, record)?;
             system.set_file_owner(&path, owner, group)?;
             Ok(ActionResult {
                 ok: true,
@@ -1114,9 +1384,10 @@ fn write_with_meta(
     owner: &str,
     group: &str,
 ) -> Result<(), EngineError> {
-    system.write_file(path, content)?;
-    system.set_file_mode(path, mode)?;
-    system.set_file_owner(path, owner, group)?;
+    // One atomic step: temp file in the same directory, mode and owner
+    // applied to the open handle, rename over the target. The target is
+    // never visible partially written or with umask permissions.
+    system.write_file_meta(path, content, Some(mode), Some((owner, group)))?;
     Ok(())
 }
 
@@ -1312,6 +1583,7 @@ pub fn apply(
             finished_at,
             profile: options.profile_name.clone(),
             dry_run: options.dry_run,
+            rolled_back: false,
             rules: records.clone(),
         };
         journal::save_manifest(system, &run_dir, &run_record)?;

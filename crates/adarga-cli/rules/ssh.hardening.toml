@@ -61,7 +61,15 @@ name = "ssh"
 type = "write_file"
 path = "/etc/ssh/sshd_config.d/00-hardening.conf"
 mode = "0600"
-validate = { command = ["sshd", "-t"], mode = "after" }
+# The candidate is validated in isolation with `sshd -t -f` BEFORE it is
+# installed (catches syntax errors early), and the effective combined
+# configuration is validated with `sshd -t` AFTER installation (catches
+# conflicts with other drop-ins) — on failure the journal backup is
+# restored automatically and the reload action below never runs.
+validate = [
+    { command = ["sshd", "-t", "-f", "{path}"], mode = "before" },
+    { command = ["sshd", "-t"], mode = "after" },
+]
 content = """# Managed by adarga (rule ssh.hardening). Changes are journalled.
 PermitRootLogin no
 PasswordAuthentication no

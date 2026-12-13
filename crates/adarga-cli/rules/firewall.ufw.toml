@@ -1,7 +1,7 @@
 schema = 1
 id = "firewall.ufw"
 title = "Perimeter firewall (UFW)"
-description = "Installs UFW, sets default deny incoming / allow outgoing, opens the configured TCP ports (config keys [firewall] allowed_ports) and optionally allows traffic on a trusted interface (config key [firewall] trusted_interface). Addresses CIS Ubuntu 24.04 controls 4.2.1 (package_ufw_installed), 4.2.3 (check_ufw_active, service_ufw_enabled) and 4.2.7 (set_ufw_default_rule)."
+description = "Installs UFW, sets default deny incoming / allow outgoing, opens the configured TCP ports (config key [firewall] allowed_ports) and optionally allows traffic on a trusted interface (config key [firewall] trusted_interface). Ports are applied one command per port, never through a shell string. Addresses CIS Ubuntu 24.04 controls 4.2.1 (package_ufw_installed), 4.2.3 (check_ufw_active, service_ufw_enabled) and 4.2.7 (set_ufw_default_rule)."
 severity = "high"
 requires_root = true
 safe_in_container = false
@@ -32,10 +32,12 @@ expect = { type = "output_contains", patterns = [
     "Default: allow (outgoing)",
 ] }
 
+# One clean argv per configured port; `item` is bound to each element.
 [[audit.checks]]
-type = "command"
-argv = ["sh", "-c", "for p in {{ firewall.allowed_ports | join(' ') }}; do ufw status | grep -q $p/tcp || exit 1; done"]
-expect = { type = "exit_zero" }
+type = "command_each"
+list = "firewall.allowed_ports"
+argv_template = ["ufw", "status"]
+expect = { type = "output_contains", patterns = ["{{ item }}/tcp"] }
 
 [[audit.checks]]
 type = "service_enabled"
@@ -54,8 +56,9 @@ type = "command"
 argv = ["ufw", "default", "allow", "outgoing"]
 
 [[apply.actions]]
-type = "command"
-argv = ["sh", "-c", "for p in {{ firewall.allowed_ports | join(' ') }}; do ufw allow $p/tcp; done"]
+type = "command_each"
+list = "firewall.allowed_ports"
+argv_template = ["ufw", "allow", "{{ item }}/tcp"]
 
 [[apply.actions]]
 type = "command"

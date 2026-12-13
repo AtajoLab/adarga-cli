@@ -5,6 +5,7 @@ use super::*;
 use crate::config::ResolvedProfile;
 use crate::journal;
 use crate::rule::Rule;
+use crate::system::RealSystem;
 use crate::system::{CommandOutput, MockSystem};
 
 const STATE_ROOT: &str = "/var/lib/adarga";
@@ -729,4 +730,430 @@ all = ["x"]
     // The journal still exists so a rollback is possible.
     let run_dir = journal::run_dir(STATE_ROOT, outcome.run_id.as_ref().unwrap());
     assert!(journal::load_manifest(&system, &run_dir).is_ok());
+}
+
+#[test]
+fn command_each_runs_one_argv_per_element() {
+    let mut system = MockSystem::new();
+    for port in [22, 80, 443] {
+        let port_string = format!("{port}/tcp");
+        system.add_command(&["ufw", "allow", &port_string], CommandOutput::success(0));
+    }
+    // `ufw status` prints the full rule set once; every port appears.
+    system.add_command(
+        &["ufw", "status"],
+        CommandOutput::with_stdout(0, "22/tcp ALLOW\n80/tcp ALLOW\n443/tcp ALLOW\n"),
+    );
+    let rule = Rule::from_toml_str(
+        r#"
+id = "firewall.ufw"
+title = "Firewall"
+description = "UFW perimeter."
+severity = "high"
+
+[params.firewall]
+allowed_ports = [22, 80, 443]
+
+[[audit.checks]]
+type = "command_each"
+list = "firewall.allowed_ports"
+argv_template = ["ufw", "status"]
+expect = { type = "output_contains", patterns = ["{{ item }}/tcp"] }
+
+[[apply.actions]]
+type = "command_each"
+list = "firewall.allowed_ports"
+argv_template = ["ufw", "allow", "{{ item }}/tcp"]
+"#,
+    )
+    .unwrap();
+    let outcome = audit(
+        &system,
+        std::slice::from_ref(&rule),
+        &base_profile(),
+        &empty_config(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(outcome.records[0].status, RuleStatus::Pass);
+
+    // Apply needs the rule to be non-compliant first; add a file marker the
+    // audit requires and the apply writes.
+    let rule = Rule::from_toml_str(
+        r#"
+id = "firewall.ufw"
+title = "Firewall"
+description = "UFW perimeter."
+severity = "high"
+
+[params.firewall]
+allowed_ports = [22, 80, 443]
+
+[[audit.checks]]
+type = "file_contains"
+path = "/etc/ufw/adarga-marker"
+all = ["ok"]
+
+[[audit.checks]]
+type = "command_each"
+list = "firewall.allowed_ports"
+argv_template = ["ufw", "status"]
+expect = { type = "output_contains", patterns = ["{{ item }}/tcp"] }
+
+[[apply.actions]]
+type = "command_each"
+list = "firewall.allowed_ports"
+argv_template = ["ufw", "allow", "{{ item }}/tcp"]
+
+[[apply.actions]]
+type = "write_file"
+path = "/etc/ufw/adarga-marker"
+content = "ok\n"
+mode = "0644"
+"#,
+    )
+    .unwrap();
+    let outcome = apply(
+        &system,
+        &[rule],
+        &base_profile(),
+        &empty_config(),
+        &opts(None, false),
+    )
+    .unwrap();
+    assert_eq!(
+        outcome.records[0].status,
+        RuleStatus::Fixed,
+        "{}",
+        outcome.records[0].message
+    );
+    // One clean argv per port, no shell in sight.
+    let ufw_allows: Vec<_> = system
+        .commands_run()
+        .into_iter()
+        .filter(|argv| argv.get(1).map(|s| s.as_str()) == Some("allow"))
+        .collect();
+    assert_eq!(ufw_allows.len(), 3);
+    assert!(ufw_allows
+        .iter()
+        .all(|argv| argv.first() == Some(&"ufw".to_string())));
+}
+
+#[test]
+fn command_each_fails_when_any_invocation_fails() {
+    let mut system = MockSystem::new();
+    system.add_command(&["ufw", "allow", "22/tcp"], CommandOutput::success(0));
+    system.add_command(
+        &["ufw", "allow", "80/tcp"],
+        CommandOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "bad rule".to_string(),
+        },
+    );
+    let rule = Rule::from_toml_str(
+        r#"
+id = "firewall.ufw"
+title = "Firewall"
+description = "UFW perimeter."
+severity = "high"
+
+[params.firewall]
+allowed_ports = [22, 80]
+
+[[audit.checks]]
+type = "file_contains"
+path = "/etc/ufw/adarga-marker"
+all = ["missing"]
+
+[[apply.actions]]
+type = "command_each"
+list = "firewall.allowed_ports"
+argv_template = ["ufw", "allow", "{{ item }}/tcp"]
+"#,
+    )
+    .unwrap();
+    let outcome = apply(
+        &system,
+        &[rule],
+        &base_profile(),
+        &empty_config(),
+        &opts(None, false),
+    )
+    .unwrap();
+    assert_eq!(outcome.records[0].status, RuleStatus::Failed);
+    assert!(outcome.records[0].message.contains("80/tcp"));
+}
+
+#[test]
+fn meta_only_snapshot_of_protected_file_stores_no_content() {
+    // chmod/chown on /etc/shadow: the journal must never contain its
+    // content, only metadata.
+    let system = MockSystem::new();
+    system.add_file_mode(
+        "/etc/shadow",
+        "root:$6$SOMEHASH$:20000:0:99999:7:::\n",
+        0o640,
+    );
+    let rule = Rule::from_toml_str(
+        r#"
+id = "permissions.shadow"
+title = "Shadow mode"
+description = "Enforces 0600 on /etc/shadow."
+severity = "medium"
+
+[[audit.checks]]
+type = "file_mode"
+path = "/etc/shadow"
+mode = "0600"
+
+[[apply.actions]]
+type = "file_mode"
+path = "/etc/shadow"
+mode = "0600"
+"#,
+    )
+    .unwrap();
+    let outcome = apply(
+        &system,
+        &[rule],
+        &base_profile(),
+        &empty_config(),
+        &opts(None, false),
+    )
+    .unwrap();
+    assert_eq!(outcome.records[0].status, RuleStatus::Fixed);
+
+    // Persist the journal exactly as the CLI does.
+    let run_id = outcome.run_id.clone().unwrap();
+    let dir = journal::run_dir(STATE_ROOT, &run_id);
+    let record = RunRecord {
+        run_id,
+        started_at: String::new(),
+        finished_at: String::new(),
+        profile: "base".to_string(),
+        dry_run: false,
+        rolled_back: false,
+        rules: outcome.records.clone(),
+    };
+    journal::save_manifest(&system, &dir, &record).unwrap();
+    let persisted = journal::load_manifest(&system, &dir).unwrap();
+    let backup = &persisted.rules[0].files[0];
+    assert!(
+        backup.content.is_none(),
+        "shadow content leaked: {:?}",
+        backup.content
+    );
+    assert!(backup.content_protected, "shadow must be marked protected");
+    assert_eq!(backup.mode, Some(0o640), "metadata must be recorded");
+
+    // Rollback restores the metadata (mode back to 0640) without content.
+    let results = journal::rollback(&system, &persisted).unwrap();
+    assert_eq!(system.file_mode("/etc/shadow").unwrap(), 0o640);
+    assert!(
+        results[0].2.iter().any(|n| n.contains("protected path")),
+        "notes: {:?}",
+        results[0].2
+    );
+}
+
+#[test]
+fn json_report_contains_no_file_contents() {
+    let system = MockSystem::new();
+    system.add_file("/etc/issue", "old banner with content\n");
+    let rules = vec![banner_rule()];
+    let outcome = apply(
+        &system,
+        &rules,
+        &base_profile(),
+        &empty_config(),
+        &opts(None, false),
+    )
+    .unwrap();
+    let run = RunRecord {
+        run_id: outcome.run_id.clone().unwrap_or_default(),
+        started_at: String::new(),
+        finished_at: String::new(),
+        profile: "base".to_string(),
+        dry_run: false,
+        rolled_back: false,
+        rules: outcome.records.clone(),
+    };
+    let json = crate::report::render_json(&run).unwrap();
+    assert!(
+        !json.contains("old banner with content"),
+        "JSON report leaked file contents: {json}"
+    );
+    assert!(json.contains("/etc/issue"), "path must be kept");
+    assert!(json.contains("\"mode\""), "mode must be kept");
+}
+
+#[test]
+fn rollback_replays_reload_and_marks_packages_partial() {
+    // A rule with reload + package install: rollback restores the file,
+    // replays the reload (C2) and reports PartiallyReverted because the
+    // package stays installed.
+    let mut system = MockSystem::new();
+    system.add_file("/etc/ssh/sshd_config.d/00-hardening.conf", "# old\n");
+    system.add_command(
+        &["apt-get", "install", "-y", "openssh-server"],
+        CommandOutput::success(0),
+    );
+    system.add_command(&["systemctl", "reload", "ssh"], CommandOutput::success(0));
+
+    let rule = Rule::from_toml_str(
+        r#"
+id = "ssh.hardening"
+title = "SSH hardening"
+description = "Drop-in."
+severity = "high"
+
+[[audit.checks]]
+type = "file_contains"
+path = "/etc/ssh/sshd_config.d/00-hardening.conf"
+all = ["PermitRootLogin no"]
+
+[[apply.actions]]
+type = "install_packages"
+names = ["openssh-server"]
+
+[[apply.actions]]
+type = "write_file"
+path = "/etc/ssh/sshd_config.d/00-hardening.conf"
+content = "PermitRootLogin no\n"
+mode = "0600"
+
+[[apply.actions]]
+type = "reload_service"
+name = "ssh"
+"#,
+    )
+    .unwrap();
+    let outcome = apply(
+        &system,
+        &[rule],
+        &base_profile(),
+        &empty_config(),
+        &opts(None, false),
+    )
+    .unwrap();
+    assert_eq!(outcome.records[0].status, RuleStatus::Fixed);
+    let record = RunRecord {
+        run_id: outcome.run_id.unwrap_or_default(),
+        started_at: String::new(),
+        finished_at: String::new(),
+        profile: "base".to_string(),
+        dry_run: false,
+        rolled_back: false,
+        rules: outcome.records.clone(),
+    };
+    let results = journal::rollback(&system, &record).unwrap();
+    let (id, outcome, notes) = &results[0];
+    assert_eq!(id, "ssh.hardening");
+    assert_eq!(*outcome, journal::RollbackOutcome::PartiallyReverted);
+    assert!(notes.iter().any(|n| n.contains("restored /etc/ssh")));
+    // C2: the reload was replayed after restoring the file.
+    assert!(
+        notes.iter().any(|n| n.contains("reloaded service ssh")),
+        "notes: {notes:?}"
+    );
+    assert!(
+        system
+            .commands_run()
+            .iter()
+            .any(|argv| argv == &vec!["systemctl", "reload", "ssh"]),
+        "reload must be replayed"
+    );
+    assert!(notes.iter().any(|n| n.contains("packages installed")));
+    assert_eq!(
+        system
+            .read_file("/etc/ssh/sshd_config.d/00-hardening.conf")
+            .unwrap(),
+        "# old\n"
+    );
+}
+
+#[test]
+fn rollback_is_idempotent_via_manifest_marker() {
+    let (system, run, dir) = sample_record();
+    system.add_file_mode("/etc/issue", "new banner\n", 0o600);
+    journal::save_manifest(&system, &dir, &run).unwrap();
+
+    assert!(!journal::is_rolled_back(&run));
+    let results = journal::rollback(&system, &run).unwrap();
+    assert_eq!(results[0].1, journal::RollbackOutcome::Reverted);
+    journal::mark_rolled_back(&system, &dir, &run).unwrap();
+
+    let reloaded = journal::load_manifest(&system, &dir).unwrap();
+    assert!(journal::is_rolled_back(&reloaded));
+    // A second rollback is refused by the CLI layer using this flag.
+}
+
+fn sample_record() -> (MockSystem, RunRecord, String) {
+    let system = MockSystem::new();
+    let run = RunRecord {
+        run_id: "r1".to_string(),
+        started_at: "2026-02-14T10:00:00Z".to_string(),
+        finished_at: "2026-02-14T10:01:00Z".to_string(),
+        profile: "base".to_string(),
+        dry_run: false,
+        rolled_back: false,
+        rules: vec![RuleRecord {
+            id: "banner.legal".to_string(),
+            title: "Banner".to_string(),
+            severity: "low".to_string(),
+            refs: Default::default(),
+            status: RuleStatus::Fixed,
+            message: "applied".to_string(),
+            checks: Vec::new(),
+            post_checks: Vec::new(),
+            files: vec![crate::journal::FileBackup {
+                path: "/etc/issue".to_string(),
+                existed: true,
+                content: Some("old banner\n".to_string()),
+                checksum: None,
+                content_protected: false,
+                mode: Some(0o644),
+                owner: Some("root".to_string()),
+                group: Some("root".to_string()),
+            }],
+            services: vec![crate::journal::ServiceOp {
+                name: "ssh".to_string(),
+                op: "reload".to_string(),
+                was_enabled: None,
+            }],
+            commands: Vec::new(),
+            warnings: Vec::new(),
+            rollback_supported: true,
+        }],
+    };
+    let dir = "/var/lib/adarga/runs/r1".to_string();
+    (system, run, dir)
+}
+
+#[test]
+fn journal_manifest_permissions_are_restricted() {
+    // Real filesystem: the run dir must be 0700 and the manifest 0600.
+    let root = std::env::temp_dir().join(format!(
+        "adarga-journal-{}-{}",
+        std::process::id(),
+        time::OffsetDateTime::now_utc().unix_timestamp_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let system = RealSystem::with_root(&root);
+    let (mock, run, _dir) = sample_record();
+    let _ = mock;
+    let dir = journal::run_dir("/var/lib/adarga", &run.run_id);
+    journal::save_manifest(&system, &dir, &run).unwrap();
+    let manifest = format!("{dir}/manifest.json");
+    let mode = system.file_mode(&manifest).unwrap();
+    assert_eq!(mode & 0o777, 0o600, "manifest mode {:o}", mode);
+    let dir_mode = system
+        .file_mode(&journal::run_dir("/var/lib/adarga", &run.run_id))
+        .unwrap_or_else(|_| {
+            // file_mode on a directory: metadata works the same way.
+            system.file_mode(&dir).unwrap()
+        });
+    assert_eq!(dir_mode & 0o777, 0o700, "run dir mode {:o}", dir_mode);
+    let _ = std::fs::remove_dir_all(&root);
 }

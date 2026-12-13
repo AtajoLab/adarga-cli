@@ -112,6 +112,16 @@ pub enum Check {
     ServiceActive { name: String },
     /// The systemd service must be enabled at boot.
     ServiceEnabled { name: String },
+    /// Run one command per element of the list parameter; every invocation
+    /// must pass `expect`. Renders each argv with the element bound to
+    /// `item` (accessed as `item` in templates). Shell-free by design.
+    CommandEach {
+        argv_template: Vec<String>,
+        /// Dotted path into the parameter table, e.g. `firewall.allowed_ports`.
+        list: String,
+        #[serde(default)]
+        expect: CommandExpect,
+    },
     /// Informational swap audit: reports swap entries and whether they look
     /// encrypted. Never changes anything and always passes; the detail
     /// message carries the findings.
@@ -152,6 +162,7 @@ pub enum Action {
     /// Render `content` (a template over the resolved parameters) and write
     /// it to `path` with the given mode/owner, backing up the original into
     /// the run journal first. No-op when the file already matches.
+    /// `validate` accepts one or more validators, applied in order.
     WriteFile {
         path: String,
         content: String,
@@ -160,8 +171,8 @@ pub enum Action {
         owner: String,
         #[serde(default = "default_root")]
         group: String,
-        #[serde(default)]
-        validate: Option<Validate>,
+        #[serde(default, deserialize_with = "one_or_many")]
+        validate: Vec<Validate>,
         #[serde(default)]
         when: Option<String>,
     },
@@ -202,6 +213,18 @@ pub enum Action {
         #[serde(default)]
         when: Option<String>,
     },
+    /// Run one command per element of the list parameter: the argv template
+    /// is rendered once per element with `item` bound to it. Shell-free by
+    /// design: one clean argv per element instead of a `sh -c` loop.
+    CommandEach {
+        argv_template: Vec<String>,
+        /// Dotted path into the parameter table, e.g. `firewall.allowed_ports`.
+        list: String,
+        #[serde(default)]
+        failure: FailurePolicy,
+        #[serde(default)]
+        when: Option<String>,
+    },
     /// Change a file's permission mode.
     FileMode {
         path: String,
@@ -226,6 +249,7 @@ impl Action {
             Action::InstallPackages { when, .. }
             | Action::WriteFile { when, .. }
             | Action::Command { when, .. }
+            | Action::CommandEach { when, .. }
             | Action::EnableService { when, .. }
             | Action::RestartService { when, .. }
             | Action::ReloadService { when, .. }
@@ -329,6 +353,23 @@ fn default_root() -> String {
     "root".to_string()
 }
 
+/// Accept a single table or an array of tables for `validate`.
+fn one_or_many<'de, D>(deserializer: D) -> Result<Vec<Validate>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(Validate),
+        Many(Vec<Validate>),
+    }
+    Ok(match OneOrMany::deserialize(deserializer)? {
+        OneOrMany::One(v) => vec![v],
+        OneOrMany::Many(v) => v,
+    })
+}
+
 fn default_schema() -> u32 {
     RULE_SCHEMA_VERSION
 }
@@ -407,7 +448,7 @@ impl Rule {
         match action {
             Action::WriteFile { mode, validate, .. } => {
                 validate_mode(&self.id, mode)?;
-                if let Some(v) = validate {
+                for v in validate {
                     if v.command.is_empty() {
                         return Err(RuleError::new(
                             &self.id,
@@ -719,11 +760,9 @@ validate = { command = ["visudo", "-cf", "{path}"], mode = "before" }
         let actions = &rule.apply.unwrap().actions;
         // The sudoers write_file replaced the command action at index 1.
         match &actions[1] {
-            Action::WriteFile {
-                validate: Some(v), ..
-            } => {
-                assert_eq!(v.command, vec!["visudo", "-cf", "{path}"]);
-                assert_eq!(v.mode, ValidateMode::Before);
+            Action::WriteFile { validate, .. } if validate.len() == 1 => {
+                assert_eq!(validate[0].command, vec!["visudo", "-cf", "{path}"]);
+                assert_eq!(validate[0].mode, ValidateMode::Before);
             }
             other => panic!("unexpected action: {other:?}"),
         }

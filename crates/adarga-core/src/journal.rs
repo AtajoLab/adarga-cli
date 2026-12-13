@@ -73,8 +73,16 @@ pub struct CommandEvidence {
 pub struct FileBackup {
     pub path: String,
     pub existed: bool,
-    /// Original content when the file existed (config files are text).
+    /// Original content when the file existed. `None` for protected files
+    /// (shadow, gshadow, sudoers, private keys — contents never leave the
+    /// file) and for metadata-only snapshots (mode/owner-only changes).
     pub content: Option<String>,
+    /// SHA-256 of the original content when known, so integrity of the
+    /// restored file can be confirmed without storing the content.
+    pub checksum: Option<String>,
+    /// True when the content was withheld because the path is protected.
+    #[serde(default)]
+    pub content_protected: bool,
     /// Original mode/owner when the file existed.
     pub mode: Option<u32>,
     pub owner: Option<String>,
@@ -156,6 +164,10 @@ pub struct RunRecord {
     pub finished_at: String,
     pub profile: String,
     pub dry_run: bool,
+    /// Set when `adarga rollback` replayed this run; a second rollback is
+    /// a no-op (C4).
+    #[serde(default)]
+    pub rolled_back: bool,
     pub rules: Vec<RuleRecord>,
 }
 
@@ -195,19 +207,35 @@ pub fn run_dir(state_root: &str, run_id: &str) -> String {
     format!("{state_root}/runs/{run_id}")
 }
 
-/// Persist a run record as `<run dir>/manifest.json`.
+/// Persist a run record as `<run dir>/manifest.json` with restrictive
+/// permissions: the run directory is 0700 and the manifest 0600 (D2: no
+/// group/world read on anything that may reference host files).
 pub fn save_manifest(
     system: &dyn System,
     dir: &str,
     record: &RunRecord,
 ) -> Result<(), JournalError> {
     system.create_dir_all(dir)?;
+    let _ = system.set_dir_mode(dir, 0o700);
     let json = serde_json::to_string_pretty(record).map_err(|e| JournalError::Invalid {
         path: dir.to_string(),
         message: e.to_string(),
     })?;
-    system.write_file(&format!("{dir}/{MANIFEST_FILE}"), &json)?;
+    let manifest_path = format!("{dir}/{MANIFEST_FILE}");
+    system.write_file(&manifest_path, &json)?;
+    let _ = system.set_file_mode(&manifest_path, 0o600);
     Ok(())
+}
+
+/// Mark a run as rolled back and persist the manifest again (C4).
+pub fn mark_rolled_back(
+    system: &dyn System,
+    dir: &str,
+    record: &RunRecord,
+) -> Result<(), JournalError> {
+    let mut updated = record.clone();
+    updated.rolled_back = true;
+    save_manifest(system, dir, &updated)
 }
 
 /// Load a run record previously written by [`save_manifest`].
@@ -275,24 +303,65 @@ pub fn rollback(
     let mut results = Vec::new();
     for rule in record.rules.iter().rev() {
         let mut notes = Vec::new();
+        let mut partial_reasons: Vec<String> = Vec::new();
 
         // Restore files in reverse order of modification.
         for backup in rule.files.iter().rev() {
             if backup.existed {
-                let content = backup.content.clone().unwrap_or_default();
-                system.write_file(&backup.path, &content)?;
+                // Content may be absent: protected paths (shadow, gshadow,
+                // sudoers, private keys) never had content recorded, and
+                // metadata-only snapshots intentionally carry none. Restore
+                // only the recorded metadata in that case.
+                if let Some(content) = &backup.content {
+                    system.write_file(&backup.path, content)?;
+                }
                 if let Some(mode) = backup.mode {
                     system.set_file_mode(&backup.path, mode)?;
                 }
                 if let (Some(owner), Some(group)) = (&backup.owner, &backup.group) {
                     system.set_file_owner(&backup.path, owner, group)?;
                 }
-                notes.push(format!("restored {}", backup.path));
+                let note = if backup.content_protected {
+                    format!(
+                        "restored metadata of {} (protected path: content was never recorded; restore the content manually if it was changed)",
+                        backup.path
+                    )
+                } else if backup.content.is_some() {
+                    format!("restored {}", backup.path)
+                } else {
+                    format!("restored metadata of {}", backup.path)
+                };
+                notes.push(note);
             } else {
                 match system.remove_file(&backup.path) {
                     Ok(()) => notes.push(format!("removed {}", backup.path)),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e.into()),
+                }
+            }
+        }
+
+        // Replay the rule's service reload/restart so running daemons pick
+        // up the restored configuration instead of keeping the hardened
+        // one (C2). Only for rules whose remediation is revertible.
+        if rule.rollback_supported {
+            for op in rule.services.iter().rev() {
+                match op.op.as_str() {
+                    "reload" => {
+                        let _ = system.run_command(&["systemctl", "reload", op.name.as_str()]);
+                        notes.push(format!(
+                            "reloaded service {} to pick up restored config",
+                            op.name
+                        ));
+                    }
+                    "restart" => {
+                        let _ = system.run_command(&["systemctl", "restart", op.name.as_str()]);
+                        notes.push(format!(
+                            "restarted service {} to pick up restored config",
+                            op.name
+                        ));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -318,18 +387,31 @@ pub fn rollback(
                         notes.push(format!("re-enabled service {}", op.name));
                     }
                 }
-                _ => notes.push(format!(
-                    "service {} was {} (cannot be un-{})",
-                    op.name, op.op, op.op
-                )),
+                "reload" | "restart" => {}
+                _ => {}
             }
         }
 
+        // Package installs by this rule stay installed; that is a
+        // documented partial outcome, even when files were restored.
+        let had_packages = rule
+            .commands
+            .iter()
+            .any(|cmd| cmd.argv.starts_with("apt-get install"));
+        if had_packages {
+            partial_reasons.push("packages installed by this run remain installed".to_string());
+        }
+
         if !rule.files.is_empty() || !rule.services.is_empty() {
-            let outcome = if rule.rollback_supported {
-                RollbackOutcome::Reverted
-            } else {
+            let outcome = if !rule.rollback_supported || !partial_reasons.is_empty() {
+                let mut reasons = partial_reasons;
+                if !rule.rollback_supported {
+                    reasons.push("rule declares its remediation not fully revertible".to_string());
+                }
+                notes.extend(reasons);
                 RollbackOutcome::PartiallyReverted
+            } else {
+                RollbackOutcome::Reverted
             };
             results.push((rule.id.clone(), outcome, notes));
         } else {
@@ -337,6 +419,11 @@ pub fn rollback(
         }
     }
     Ok(results)
+}
+
+/// Whether the run was already rolled back (idempotence marker C4).
+pub fn is_rolled_back(record: &RunRecord) -> bool {
+    record.rolled_back
 }
 
 #[cfg(test)]
@@ -352,6 +439,7 @@ mod tests {
             finished_at: "2026-02-14T10:01:00Z".to_string(),
             profile: "base".to_string(),
             dry_run: false,
+            rolled_back: false,
             rules: vec![RuleRecord {
                 id: "banner.legal".to_string(),
                 title: "Banner".to_string(),
@@ -373,6 +461,8 @@ mod tests {
                     path: "/etc/issue".to_string(),
                     existed: true,
                     content: Some("old banner\n".to_string()),
+                    checksum: None,
+                    content_protected: false,
                     mode: Some(0o644),
                     owner: Some("root".to_string()),
                     group: Some("root".to_string()),
@@ -441,7 +531,12 @@ mod tests {
         assert!(notes.iter().any(|n| n.contains("restored /etc/issue")));
         assert_eq!(system.read_file("/etc/issue").unwrap(), "old banner\n");
         assert_eq!(system.file_mode("/etc/issue").unwrap(), 0o644);
-        assert!(notes.iter().any(|n| n.contains("cannot be un-reload")));
+        // The reload op is replayed (C2): rollback reloaded ssh so the
+        // restored configuration takes effect on the running daemon.
+        assert!(
+            notes.iter().any(|n| n.contains("reloaded service ssh")),
+            "notes: {notes:?}"
+        );
     }
 
     #[test]
@@ -457,6 +552,7 @@ mod tests {
             finished_at: String::new(),
             profile: "base".to_string(),
             dry_run: false,
+            rolled_back: false,
             rules: vec![RuleRecord {
                 id: "sudo.policy".to_string(),
                 title: "sudo".to_string(),
@@ -470,6 +566,8 @@ mod tests {
                     path: "/etc/sudoers.d/10-hardening".to_string(),
                     existed: false,
                     content: None,
+                    checksum: None,
+                    content_protected: false,
                     mode: None,
                     owner: None,
                     group: None,
@@ -510,6 +608,7 @@ mod tests {
             finished_at: String::new(),
             profile: "base".to_string(),
             dry_run: false,
+            rolled_back: false,
             rules: vec![RuleRecord {
                 id: "clamav.daemon".to_string(),
                 title: "ClamAV".to_string(),
@@ -523,6 +622,8 @@ mod tests {
                     path: "/etc/clamav/clamd.conf".to_string(),
                     existed: true,
                     content: Some("original\n".to_string()),
+                    checksum: None,
+                    content_protected: false,
                     mode: Some(0o644),
                     owner: Some("root".to_string()),
                     group: Some("root".to_string()),

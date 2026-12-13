@@ -72,6 +72,17 @@ pub trait LockHandle: Send + Sync {}
 pub trait System {
     fn read_file(&self, path: &str) -> io::Result<String>;
     fn write_file(&self, path: &str, content: &str) -> io::Result<()>;
+    /// Write `content` to `path` atomically: temporary file in the same
+    /// directory, mode and owner applied to the open file descriptor, then
+    /// a rename over the target. A crash mid-write must never leave a
+    /// truncated or wrongly-permissioned target.
+    fn write_file_meta(
+        &self,
+        path: &str,
+        content: &str,
+        mode: Option<u32>,
+        owner: Option<(&str, &str)>,
+    ) -> Result<(), SystemError>;
     fn file_exists(&self, path: &str) -> bool;
     fn file_mode(&self, path: &str) -> io::Result<u32>;
     fn set_file_mode(&self, path: &str, mode: u32) -> io::Result<()>;
@@ -79,6 +90,8 @@ pub trait System {
     fn set_file_owner(&self, path: &str, owner: &str, group: &str) -> Result<(), SystemError>;
     fn remove_file(&self, path: &str) -> io::Result<()>;
     fn create_dir_all(&self, path: &str) -> io::Result<()>;
+    /// Best-effort directory mode set; used to restrict the run journal.
+    fn set_dir_mode(&self, path: &str, mode: u32) -> io::Result<()>;
     fn run_command(&self, argv: &[&str]) -> Result<CommandOutput, SystemError>;
     fn is_root(&self) -> bool;
     fn env_var(&self, name: &str) -> Option<String>;
@@ -165,6 +178,102 @@ impl System for RealSystem {
         std::fs::write(resolved, content)
     }
 
+    fn write_file_meta(
+        &self,
+        path: &str,
+        content: &str,
+        mode: Option<u32>,
+        owner: Option<(&str, &str)>,
+    ) -> Result<(), SystemError> {
+        let resolved = self.resolve(path);
+        let parent = resolved
+            .parent()
+            .ok_or_else(|| SystemError::Io(io::Error::other("path has no parent")))?;
+        std::fs::create_dir_all(parent).map_err(SystemError::Io)?;
+
+        // Temporary file in the SAME directory so rename(2) is atomic.
+        let file_name = resolved
+            .file_name()
+            .ok_or_else(|| SystemError::Io(io::Error::other("path has no file name")))?;
+        let mut candidate = parent.join(format!(
+            ".{}.adarga-tmp-{}",
+            file_name.to_string_lossy(),
+            std::process::id()
+        ));
+        // Defuse concurrent writes to the same target within one process.
+        if candidate.exists() {
+            candidate = parent.join(format!(
+                ".{}.adarga-tmp-{}-{}",
+                file_name.to_string_lossy(),
+                std::process::id(),
+                time::OffsetDateTime::now_utc().unix_timestamp_nanos()
+            ));
+        }
+        let cleanup = |candidate: &Path| {
+            let _ = std::fs::remove_file(candidate);
+        };
+
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&candidate)
+            .map_err(SystemError::Io)?;
+        let fd = std::os::unix::io::AsRawFd::as_raw_fd(&file);
+
+        // Mode and owner are set on the open handle BEFORE any content is
+        // visible at the target path, so a newly created file never exists
+        // with umask permissions.
+        if let Some(mode) = mode {
+            let result = unsafe { libc::fchmod(fd, mode) };
+            if result != 0 {
+                cleanup(&candidate);
+                return Err(SystemError::Io(io::Error::last_os_error()));
+            }
+        }
+        if let Some((user, group)) = owner {
+            let uid = self.resolve_user(user).ok_or_else(|| {
+                cleanup(&candidate);
+                SystemError::Io(io::Error::other(format!("unknown user `{user}`")))
+            })?;
+            let gid = self.resolve_group(group).ok_or_else(|| {
+                cleanup(&candidate);
+                SystemError::Io(io::Error::other(format!("unknown group `{group}`")))
+            })?;
+            let result = unsafe { libc::fchown(fd, uid, gid) };
+            if result != 0 {
+                cleanup(&candidate);
+                return Err(SystemError::Io(io::Error::last_os_error()));
+            }
+        }
+
+        {
+            use std::io::Write;
+            let mut handle = &file;
+            handle.write_all(content.as_bytes()).map_err(|e| {
+                cleanup(&candidate);
+                SystemError::Io(e)
+            })?;
+            handle.flush().map_err(|e| {
+                cleanup(&candidate);
+                SystemError::Io(e)
+            })?;
+            handle.sync_all().map_err(|e| {
+                cleanup(&candidate);
+                SystemError::Io(e)
+            })?;
+        }
+        drop(file);
+
+        // Atomic over the target: readers see either the old or the new
+        // file, never a partial write.
+        if let Err(e) = std::fs::rename(&candidate, &resolved) {
+            cleanup(&candidate);
+            return Err(SystemError::Io(e));
+        }
+        Ok(())
+    }
+
     fn file_exists(&self, path: &str) -> bool {
         self.resolve(path).exists()
     }
@@ -218,12 +327,35 @@ impl System for RealSystem {
         std::fs::create_dir_all(self.resolve(path))
     }
 
+    fn set_dir_mode(&self, path: &str, mode: u32) -> io::Result<()> {
+        let resolved = self.resolve(path);
+        let mut perms = std::fs::metadata(&resolved)?.permissions();
+        perms.set_mode(mode);
+        std::fs::set_permissions(resolved, perms)
+    }
+
     fn run_command(&self, argv: &[&str]) -> Result<CommandOutput, SystemError> {
         if argv.is_empty() {
             return Err(SystemError::Io(io::Error::other("empty argv")));
         }
+        // Controlled minimal environment: the invoking shell's full
+        // environment (including any secrets in it) must not leak into
+        // child processes. PATH is needed to resolve binaries.
+        let minimal_env: Vec<(String, String)> = vec![
+            (
+                "PATH".to_string(),
+                std::env::var("PATH").unwrap_or_else(|_| {
+                    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string()
+                }),
+            ),
+            // Keep apt non-interactive: remediation runs unattended.
+            ("DEBIAN_FRONTEND".to_string(), "noninteractive".to_string()),
+            ("LC_ALL".to_string(), "C".to_string()),
+        ];
         let output = Command::new(argv[0])
             .args(&argv[1..])
+            .env_clear()
+            .envs(minimal_env)
             .stdin(std::process::Stdio::null())
             .output()
             .map_err(|e| match e.kind() {
@@ -417,6 +549,46 @@ impl System for MockSystem {
         Ok(())
     }
 
+    fn write_file_meta(
+        &self,
+        path: &str,
+        content: &str,
+        mode: Option<u32>,
+        owner: Option<(&str, &str)>,
+    ) -> Result<(), SystemError> {
+        let mut files = self.files.borrow_mut();
+        let entry = files
+            .entry(path.to_string())
+            .or_insert_with(|| MockFile::root(String::new()));
+        entry.content = content.to_string();
+        if let Some(mode) = mode {
+            entry.mode = mode;
+        }
+        if let Some((user, group)) = owner {
+            drop(files);
+            {
+                let mut users = self.users.borrow_mut();
+                if !users.contains_key(user) {
+                    let id = Self::next_free_id(&users);
+                    users.insert(user.to_string(), id);
+                }
+            }
+            {
+                let mut groups = self.groups.borrow_mut();
+                if !groups.contains_key(group) {
+                    let id = Self::next_free_id(&groups);
+                    groups.insert(group.to_string(), id);
+                }
+            }
+            let mut files = self.files.borrow_mut();
+            if let Some(entry) = files.get_mut(path) {
+                entry.owner = user.to_string();
+                entry.group = group.to_string();
+            }
+        }
+        Ok(())
+    }
+
     fn file_exists(&self, path: &str) -> bool {
         self.files.borrow().contains_key(path)
     }
@@ -487,6 +659,11 @@ impl System for MockSystem {
 
     fn create_dir_all(&self, _path: &str) -> io::Result<()> {
         // In-memory filesystem: directories are implicit.
+        Ok(())
+    }
+
+    fn set_dir_mode(&self, _path: &str, _mode: u32) -> io::Result<()> {
+        // In-memory filesystem: no directory modes.
         Ok(())
     }
 
@@ -627,5 +804,105 @@ mod tests {
         assert_eq!(on_disk, "x = 1\n");
         assert!(system.file_exists("/etc/adarga/config.toml"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod real_write_tests {
+    use super::*;
+
+    fn temp_root() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "adarga-real-{}-{}",
+            std::process::id(),
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("etc")).unwrap();
+        // Minimal identity tables so resolve_user/resolve_group work
+        // against the root-prefixed fixture.
+        std::fs::write(dir.join("etc/passwd"), "root:x:0:0:root:/root:/bin/bash\n").unwrap();
+        std::fs::write(dir.join("etc/group"), "root:x:0:\n").unwrap();
+        dir
+    }
+
+    #[test]
+    fn write_file_meta_is_atomic_with_mode_and_owner() {
+        let root = temp_root();
+        let system = RealSystem::with_root(&root);
+        // Pre-existing file whose content must survive verbatim replacement.
+        std::fs::write(root.join("etc/target.conf"), "old\n").unwrap();
+
+        // Owner set requires root; assert mode+atomicity unconditionally
+        // and owner only when running as root.
+        let as_root = system.is_root();
+        system
+            .write_file_meta(
+                "/etc/target.conf",
+                "new content\n",
+                Some(0o600),
+                as_root.then_some(("root", "root")),
+            )
+            .unwrap();
+
+        // No temp files left behind.
+        let leftovers: Vec<_> = std::fs::read_dir(root.join("etc"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|name| name.contains("adarga-tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+        let content = std::fs::read_to_string(root.join("etc/target.conf")).unwrap();
+        assert_eq!(content, "new content\n");
+        let mode = system.file_mode("/etc/target.conf").unwrap();
+        assert_eq!(mode, 0o600, "mode must be set before rename");
+        if as_root {
+            let owner = system.file_owner("/etc/target.conf").unwrap();
+            assert_eq!(owner.user_name.as_deref(), Some("root"));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_file_meta_creates_new_file_never_with_umask_mode() {
+        let root = temp_root();
+        let system = RealSystem::with_root(&root);
+        system
+            .write_file_meta("/etc/ssh/new.conf", "x\n", Some(0o440), None)
+            .unwrap();
+        assert_eq!(system.file_mode("/etc/ssh/new.conf").unwrap(), 0o440);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_file_meta_failure_before_rename_leaves_original() {
+        let root = temp_root();
+        let system = RealSystem::with_root(&root);
+        std::fs::write(root.join("etc/keep.conf"), "original\n").unwrap();
+
+        // Unknown user fails during the fchown step, before the rename.
+        let err = system
+            .write_file_meta(
+                "/etc/keep.conf",
+                "replacement\n",
+                Some(0o600),
+                Some(("no-such-user-xyz", "root")),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("unknown user"), "{err}");
+        // The original is untouched and no temp file remains.
+        assert_eq!(
+            std::fs::read_to_string(root.join("etc/keep.conf")).unwrap(),
+            "original\n"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(root.join("etc"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|name| name.contains("adarga-tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

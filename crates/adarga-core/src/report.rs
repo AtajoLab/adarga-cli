@@ -147,8 +147,17 @@ pub fn count_statuses(rules: &[RuleRecord]) -> StatusCounts {
 }
 
 /// Render a run record as JSON.
+///
+/// File contents are stripped: the report carries the path, mode, owner
+/// and checksum of every backed-up file, never its content (D2).
 pub fn render_json(record: &RunRecord) -> Result<String, ReportError> {
-    serde_json::to_string_pretty(record).map_err(|e| ReportError::Serialization(e.to_string()))
+    let mut sanitized = record.clone();
+    for rule in &mut sanitized.rules {
+        for backup in &mut rule.files {
+            backup.content = None;
+        }
+    }
+    serde_json::to_string_pretty(&sanitized).map_err(|e| ReportError::Serialization(e.to_string()))
 }
 
 /// Render a run record as a self-contained HTML evidence report.
@@ -271,6 +280,7 @@ mod tests {
             finished_at: "2026-02-14T10:15:42Z".to_string(),
             profile: "base".to_string(),
             dry_run: false,
+            rolled_back: false,
             rules: vec![
                 RuleRecord {
                     id: "banner.legal".to_string(),
@@ -297,6 +307,8 @@ mod tests {
                         path: "/etc/issue".to_string(),
                         existed: true,
                         content: Some("old\n".to_string()),
+                        checksum: None,
+                        content_protected: false,
                         mode: Some(0o644),
                         owner: Some("root".to_string()),
                         group: Some("root".to_string()),

@@ -432,6 +432,7 @@ fn apply_outcome_to_run_record(outcome: &adarga_core::ApplyOutcome) -> RunRecord
         finished_at: String::new(),
         profile: outcome.profile.clone(),
         dry_run: outcome.dry_run,
+        rolled_back: false,
         rules: outcome.records.clone(),
     }
 }
@@ -623,6 +624,13 @@ fn run(cli: &Cli) -> Result<i32> {
             let dir = resolve_run_dir(&cli.state_root, run.as_deref())?;
             let record = adarga_core::load_manifest(&system, &dir)
                 .map_err(|e| anyhow!("loading run manifest: {e}"))?;
+            if record.rolled_back {
+                println!(
+                    "Run {} was already rolled back; nothing to do.\nUse `adarga apply` to re-harden, or pass --run <id> for another run.",
+                    record.run_id
+                );
+                return Ok(EXIT_OK);
+            }
             println!(
                 "Rolling back run {} (profile `{}`)",
                 record.run_id, record.profile
@@ -640,6 +648,12 @@ fn run(cli: &Cli) -> Result<i32> {
                     println!("  {note}");
                 }
             }
+            adarga_core::mark_rolled_back(&system, &dir, &record)
+                .map_err(|e| anyhow!("marking run rolled back: {e}"))?;
+            println!(
+                "Run {} marked as rolled back (idempotence marker).",
+                record.run_id
+            );
             Ok(EXIT_OK)
         }
         Commands::Report { run, format, out } => {
