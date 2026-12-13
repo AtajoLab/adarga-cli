@@ -98,6 +98,11 @@ jobs:
     needs: [resolve-tag, build]
     runs-on: ubuntu-latest
     steps:
+      - name: Check out the Dockerfile
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/workflows/image/Dockerfile
+          sparse-checkout-cone-mode: false
       - name: Log in to the Container registry
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9  # v3.6.0
         with:
@@ -111,6 +116,7 @@ jobs:
             --pattern "adarga-x86_64-unknown-linux-musl" --dir image
           chmod 0755 image/adarga-x86_64-unknown-linux-musl
           cp .github/workflows/image/Dockerfile image/Dockerfile
+          echo "IMAGE_VERSION=${TAG#v}" >> "$GITHUB_ENV"
         env:
           GH_TOKEN: ${{ github.token }}
       - name: Build and push the container image
@@ -119,7 +125,7 @@ jobs:
           context: image
           push: true
           tags: |
-            ${{ env.IMAGE }}:${{ needs.resolve-tag.outputs.tag }}
+            ${{ env.IMAGE }}:${{ env.IMAGE_VERSION }}
             ${{ env.IMAGE }}:latest
           labels: |
             org.opencontainers.image.source=https://github.com/atajolab/adarga-cli
