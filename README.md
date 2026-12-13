@@ -251,13 +251,13 @@ A version is produced automatically from merged pull requests:
    minimal container image to `ghcr.io/atajolab/adarga-cli` tagged with both
    the version (e.g. `0.1.1`) and `latest`.
 
-Known limitation (documented, no secrets used): a tag created by
-release-please with the built-in `GITHUB_TOKEN` does not start other
-workflows (GitHub prevents workflow chaining through `GITHUB_TOKEN`). Tags
-pushed manually (`git push origin v0.1.1`) always trigger the Release
-workflow; for release-please-created tags the Release workflow can be run
-manually via its `workflow_dispatch` input, or the owner may later add a PAT
-secret if they accept the trade-off.
+A tag created by release-please with the built-in `GITHUB_TOKEN` does
+not start other workflows through `on: push` (GitHub prevents workflow
+chaining through `GITHUB_TOKEN` events). The release-please workflow
+therefore starts the Release workflow itself through the
+`workflow_dispatch` API as soon as it creates a tag, so a merged release PR
+publishes without manual steps or extra secrets. Tags pushed manually
+(`git push origin v0.1.1`) trigger the Release workflow directly.
 
 Install from a `.deb`:
 
