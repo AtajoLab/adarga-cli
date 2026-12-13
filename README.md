@@ -1,2 +1,270 @@
-# adarga-cli
-adarga: idempotent Linux server hardening CLI (ENS / CCN-STIC / CIS) written in Rust
+# adarga
+
+Idempotent, standards-referenced Linux server hardening CLI, written in Rust.
+`adarga` audits servers against ENS (Real Decreto 311/2022, Anexo II),
+CCN-STIC 610-25 and CIS Ubuntu Linux Benchmark measures and applies the
+corresponding remediations with a journal and rollback — one command instead
+of a pile of hand-run scripts.
+
+```text
+adarga doctor              # read-only pre-flight report of the host
+adarga audit               # run every audit check (never changes anything)
+adarga apply --dry-run     # print the remediation plan
+adarga apply               # audit, then an interactive rule checklist
+adarga report --out report.html
+```
+
+## Why
+
+The owner deploys Ubuntu servers for its applications and hardened each one by
+hand with a shell script. That script had known defects: it aborted on noisy
+commands, installed sudoers without validation, restarted sshd without
+`sshd -t`, left one new backup file per day, and made audit rules immutable by
+default. `adarga` replaces it with a controlled, idempotent, auditable CLI:
+
+- **Declarative rules.** Rules are TOML documents embedded in the binary
+  (`crates/adarga-cli/rules/*.toml`); the engine interprets them. Adding a
+  rule requires no Rust changes.
+- **Standards-first.** Every rule carries `refs` to the standards it
+  implements: ENS measure codes (verified against the consolidated RD
+  311/2022), CIS rule identifiers (only those verified in the public
+  ComplianceAsCode repository for Ubuntu 24.04/22.04), and CCN-STIC 610-25
+  Anexo C section references (section-level, supplied pending verification
+  against the official PDF).
+- **Safe by default.** `apply` audits first, shows an interactive checklist
+  of non-compliant rules, snapshots every file into a run journal before
+  touching it, validates sudo candidates with `visudo -cf` before installing
+  and sshd changes with `sshd -t` after installing (restoring the backup on
+  failure), and re-verifies each rule after remediation.
+- **Evidence.** Each run produces a journal under `/var/lib/adarga/runs/`
+  and an HTML/JSON report listing every rule with its standard references
+  and result — suitable evidence for public-sector clients.
+
+## Install
+
+Download a release binary (statically linked with musl, no runtime
+dependencies on the server):
+
+```sh
+curl -LO https://github.com/AtajoLab/adarga-cli/releases/latest/download/adarga-x86_64-linux
+install -m 0755 adarga-x86_64-linux /usr/local/bin/adarga
+```
+
+Or build from source:
+
+```sh
+cargo install --git https://github.com/AtajoLab/adarga-cli
+```
+
+Static musl binaries for `x86_64` and `aarch64` are attached to each GitHub
+release by CI.
+
+## Quick start
+
+```sh
+adarga doctor                    # what kind of host is this?
+adarga audit                     # what is non-compliant? (exit 1 if any rule fails)
+adarga apply --dry-run           # what would change? nothing is written
+adarga apply                     # interactive: pick rules with checkboxes, confirm
+adarga apply --only sudo.policy  # non-interactive: apply one rule
+adarga apply --yes               # non-interactive: apply every non-compliant rule
+adarga verify                    # re-check rules applied by previous runs
+adarga report --format html --out evidence.html
+adarga rollback --run <run-id>   # undo a run's file changes
+```
+
+### The apply flow (interactive checklist)
+
+`adarga apply` is never direct:
+
+1. It runs the audit of the profile first.
+2. It shows the non-compliant rules as a multi-select checklist (rule id,
+   title, severity, ENS/CIS reference) — already-compliant rules are listed
+   separately and are not selectable.
+3. It applies only the confirmed selection, journals the changes, and
+   re-verifies each rule.
+4. When stdin is not a TTY, the command degrades cleanly: it prints the
+   non-compliant rules and exits, telling you to pass `--only <rule-id>`
+   (repeatable) or `--yes`. `--dry-run` skips the selection entirely and
+   prints the plan.
+
+## Safety model
+
+- `audit` and `doctor` never change anything.
+- `apply` without `--dry-run` still requires an explicit selection or
+  confirmation; every file modification is preceded by a snapshot in the run
+  journal under `/var/lib/adarga/runs/<run-id>/`.
+- sudoers candidates are validated with `visudo -cf` on a temporary file
+  before installation; sshd changes are validated with `sshd -t` after
+  installation and restored from the journal backup when validation fails.
+- `rollback` replays a run journal in reverse: restores files, removes files
+  it created, and reverts service enable/disable state. Rules whose
+  remediation cannot be undone (package installs, firewall state) are marked
+  in the rule and reported as such.
+- Mutating runs take an exclusive lock under the state root, so two `apply`
+  processes cannot interleave.
+- Exit codes: `0` all compliant / applied-and-verified, `1` any rule failed,
+  `2` internal error.
+
+## Configuration
+
+Everything server-specific is a config value; nothing is hardcoded. Read
+`/etc/adarga/config.toml` (override with `--config`):
+
+```toml
+[banner]
+text = "Authorized access only. Activity is monitored and reported."
+
+[firewall]
+allowed_ports = [22, 80, 443]
+trusted_interface = ""          # e.g. "docker0" on container hosts
+
+[ssh]
+allow_users = []                # e.g. ["ops"]; never hardcoded by adarga
+
+[fail2ban]
+banaction = "ufw"               # or "nftables"
+backend = "systemd"
+bantime = "10m"
+findtime = "10m"
+maxretry = 5
+
+[sysctl]
+ip_forward_off = true           # false on routers/container hosts
+
+[timesync]
+servers = ["ntp.ubuntu.com"]
+
+[sudo]
+iolog_dir = "/var/log/sudo-io"
+timestamps_timeout = 15
+
+[audit]
+immutable = false               # -e 2 in audit rules; blocks later edits until reboot
+```
+
+Any key in the config file is usable in rule templates — adding a knob
+requires no Rust changes.
+
+## Rule format
+
+See [docs/rules.md](docs/rules.md) for the full schema and how to add a rule.
+Short form:
+
+```toml
+schema = 1
+id = "ssh.hardening"
+title = "OpenSSH server hardening drop-in"
+description = "…"
+severity = "high"
+
+[refs]
+ens = "op.acc.6"                    # ENS RD 311/2022 Anexo II measure code
+cis = "sshd_disable_root_login"     # ComplianceAsCode CIS identifier
+ccn_stic = ""                       # section-level reference, verified or empty
+
+[[audit.checks]]
+type = "file_contains"
+path = "/etc/ssh/sshd_config.d/00-hardening.conf"
+all = ["PermitRootLogin no"]
+
+[[apply.actions]]
+type = "write_file"
+path = "/etc/ssh/sshd_config.d/00-hardening.conf"
+mode = "0600"
+validate = { command = ["sshd", "-t"], mode = "after" }
+content = "PermitRootLogin no\n"
+```
+
+`adarga rules list` and `adarga rules show <id>` inspect the embedded set.
+
+## Standards references
+
+- **ENS** — Real Decreto 311/2022 (Esquema Nacional de Seguridad), Anexo II
+  measures. Rule mappings use only codes verified against the consolidated
+  text (e.g. `op.exp.8` activity records, `op.exp.4` security updates,
+  `mp.com.1` secure perimeter).
+- **CCN-STIC 610-25** — "Perfilado de seguridad para distribuciones Linux",
+  Anexo C (Ubuntu). References are section-level and pending verification
+  against the official PDF; rules without a confirmed section leave the
+  field empty.
+- **CIS Ubuntu Linux Benchmark** — rule identifiers taken only from the
+  public [ComplianceAsCode](https://github.com/ComplianceAsCode/content)
+  repository (products `ubuntu2404`/`ubuntu2204`, profiles
+  `cis_level1_server`/`cis_level2_server`). No identifier for 26.04 is
+  claimed.
+
+## Rule list (base profile, first version)
+
+| Rule | Implements | ENS | CIS |
+|------|------------|-----|-----|
+| `updates.unattended_security` | unattended security upgrades | op.exp.4 | — |
+| `firewall.ufw` | UFW perimeter, deny incoming/allow outgoing, configurable ports | mp.com.1 | package_ufw_installed |
+| `ssh.hardening` | sshd drop-in (no root login, keys only, limits, forwarding off) | op.acc.6 | sshd_disable_root_login |
+| `banner.legal` | legal banner on /etc/issue and /etc/issue.net | op.acc.2 | banner_etc_issue_cis |
+| `kernel.disable_unused_modules` | disable unused filesystem/network modules | op.exp.2 | kernel_module_cramfs_disabled |
+| `sysctl.hardening` | kernel runtime hardening (redirects, rp_filter, ASLR, ptrace…) | op.exp.2 | sysctl_net_ipv4_ip_forward |
+| `limits.core_dumps` | disable user core dumps | op.exp.2 | disable_users_coredumps |
+| `permissions.identity_files` | modes/owners of shadow, gshadow, passwd, group, sshd_config | mp.com.2 | file_permissions_etc_shadow |
+| `auditd.watch_rules` | auditd watch rules (identity, sudoers, sshd, logins, modules, cron) | op.exp.8 | audit_rules_sysadmin_actions |
+| `fail2ban.jails` | default + sshd jail, systemd backend, configurable banaction | op.mon.1 | — |
+| `clamav.daemon` | ClamAV daemon with fresh signatures (freshclam-tolerant) | op.exp.6 | — |
+| `timesync.timesyncd` | systemd-timesyncd with configured NTP servers | op.exp.8 | service_timesyncd_configured |
+| `services.disable_unused` | disable avahi-daemon, cups, rpcbind when present | op.exp.2 | service_cups_disabled |
+| `sudo.policy` | sudo drop-in with use_pty, logging, timestamps, visudo-validated | op.acc.2 | sudo_add_use_pty |
+| `apparmor.enable` | AppArmor installed, loaded profiles in enforce/complain | mp.com.3 | all_apparmor_profiles_in_enforce_complain_mode |
+| `swap.audit` | report swap existence and encryption (informational) | mp.si.3 | — |
+
+The `container-host` profile extends `base`: keeps `ip_forward` enabled,
+keeps `squashfs` loaded (snap tooling), and leaves the trusted interface to
+the config. Rule 16 of the reference list (swap) is an audit-only rule, as
+agreed; LUKS volume creation is a roadmap item.
+
+## Roadmap
+
+Planned for later versions (not in this one):
+
+- LUKS-encrypted data volumes and swap (Anexo C.3.5 "Protección de
+  dispositivos portátiles - cifrado del disco").
+- PostgreSQL backups with age/rclone and restore commands.
+- Application-level verification (e.g. HTTP security headers).
+- CCN-STIC 610-25 Anexo C candidate topics, each with its section:
+  - C.2.2 Identificación (one account per person, naming conventions).
+  - C.2.3 Segregación de funciones y tareas (at least two sudo users, sudo
+    group review).
+  - C.2.5 Suspensión por no utilización (disable dormant accounts, 90 days
+    recommended).
+  - C.3.4 Protección de la integridad y la autenticidad.
+  - C.3.6 / C.4.1 Control de acceso a dispositivos extraíbles.
+  - C.4.3 Borrado y destrucción.
+  - C.5.2 Retención de registros de actividad.
+  - C.5.3 Bloqueo de sesión ante inactividad.
+  - C.5.4.3 Protección de las claves criptográficas.
+- The CCN-STIC 610-25 profile model (ENS baja/media/alta, Difusión
+  Limitada, Información Clasificada — the guide states the chosen profile
+  applies to the whole system) as an alternative profile axis.
+
+## Development
+
+```sh
+cargo test                     # unit tests (no root needed; hermetic MockSystem)
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+tests/integration/run.sh       # Docker-based integration run (ubuntu:24.04)
+```
+
+Dependency policy: keep the set small and mainstream (`clap`, `serde`,
+`toml`, `minijinja`, `dialoguer`, `anyhow`/`thiserror`, `include_dir`,
+`time`, `libc`). Every dependency must be justifiable; prefer std and
+hand-rolled solutions (the HTML report is hand-rolled for that reason).
+`deny.toml` is not used yet; policy documented here instead.
+
+## Contributing
+
+Short guide in [CONTRIBUTING.md](CONTRIBUTING.md). Security reports:
+[SECURITY.md](SECURITY.md). Third-party code policy:
+[THIRD_PARTY.md](THIRD_PARTY.md).
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE) and the SPDX headers in source files.
