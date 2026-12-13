@@ -14,6 +14,7 @@ use clap_complete::{generate, Shell};
 use include_dir::{include_dir, Dir};
 
 mod doctor;
+mod ui;
 
 /// Rules embedded at build time (adding a rule needs no Rust change).
 static EMBEDDED_RULES: Dir = include_dir!("$CARGO_MANIFEST_DIR/rules");
@@ -676,29 +677,12 @@ fn run(cli: &Cli) -> Result<i32> {
             let workspace = load_workspace(None, None)?;
             match subcommand {
                 RulesCommands::List => {
-                    for rule in &workspace.rules {
-                        let ens = if rule.refs.ens.is_empty() {
-                            "-".to_string()
-                        } else {
-                            rule.refs.ens.clone()
-                        };
-                        let cis = if rule.refs.cis.is_empty() {
-                            "-".to_string()
-                        } else {
-                            rule.refs.cis.clone()
-                        };
-                        println!(
-                            "{:<28} {:<6} ENS {:<8} CIS {} — {}",
-                            rule.id,
-                            rule.severity.as_str(),
-                            ens,
-                            cis,
-                            rule.title
-                        );
-                    }
-                    println!(
-                        "\n{} rules, profiles: base, container-host",
-                        workspace.rules.len()
+                    let profiles: Vec<&str> =
+                        workspace.profiles.iter().map(|p| p.name.as_str()).collect();
+                    let ctx = ui::RenderContext::detect();
+                    print!(
+                        "{}",
+                        ui::views::rules_list(&workspace.rules, &profiles, &ctx)
                     );
                 }
                 RulesCommands::Show { id } => {
@@ -707,9 +691,8 @@ fn run(cli: &Cli) -> Result<i32> {
                         .iter()
                         .find(|r| r.id == *id)
                         .ok_or_else(|| anyhow!("unknown rule `{id}` (see `adarga rules list`)"))?;
-                    let json = serde_json::to_string_pretty(rule)
-                        .map_err(|e| anyhow!("serialization failed: {e}"))?;
-                    println!("{json}");
+                    let ctx = ui::RenderContext::detect();
+                    print!("{}", ui::views::rules_show(rule, &ctx));
                 }
             }
             Ok(EXIT_OK)

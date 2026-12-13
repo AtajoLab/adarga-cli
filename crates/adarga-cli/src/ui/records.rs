@@ -1,0 +1,286 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Record tables and summary lines shared by `audit`, `apply`, `verify`
+//! and `rollback`: one visual language for rule results.
+//!
+//! The functions here are pure: they take records plus a
+//! [RenderContext](super::RenderContext) and return a string. Rendering is
+//! deterministic under `Palette::plain()`, which the table tests assert
+//! on.
+
+use adarga_core::{RuleRecord, RuleStatus, StatusCounts};
+use comfy_table::{Cell, Color, ContentArrangement, Table};
+
+use super::{refs_short, RenderContext};
+
+/// Column headers of the record table.
+const HEADERS: [&str; 5] = ["RULE", "RESULT", "SEVERITY", "TITLE", "REFERENCES"];
+
+fn severity_cell_color(severity: &str) -> Option<Color> {
+    match severity {
+        "high" => Some(Color::Red),
+        "medium" => Some(Color::Yellow),
+        "low" => Some(Color::Blue),
+        _ => None,
+    }
+}
+
+fn status_cell_color(status: RuleStatus) -> Color {
+    match status {
+        RuleStatus::Pass | RuleStatus::Fixed => Color::Green,
+        RuleStatus::Failed | RuleStatus::Error => Color::Red,
+        RuleStatus::Skipped | RuleStatus::Planned => Color::Yellow,
+    }
+}
+
+/// The shared record table. Colours ride on comfy-table cells; the text
+/// labels (PASS/FAIL/...) are always present.
+pub fn record_table(records: &[RuleRecord], ctx: &RenderContext) -> String {
+    let mut table = Table::new();
+    if !ctx.palette.enabled() {
+        table.force_no_tty();
+    }
+    table
+        .set_content_arrangement(ContentArrangement::Dynamic)
+        .set_width(ctx.width)
+        .load_style(comfy_table::presets::UTF8_FULL_CONDENSED)
+        .set_header(HEADERS);
+    for record in records {
+        let status = Cell::new(super::status_label(record.status))
+            .fg(status_cell_color(record.status))
+            .set_alignment(comfy_table::CellAlignment::Center);
+        let severity = severity_cell_color(&record.severity)
+            .map(|color| Cell::new(&record.severity).fg(color))
+            .unwrap_or_else(|| Cell::new(&record.severity));
+        table.add_row([
+            Cell::new(&record.id),
+            status,
+            severity,
+            Cell::new(&record.title),
+            Cell::new(refs_short(&record.refs)),
+        ]);
+    }
+    table.trim_fmt()
+}
+
+/// One-line status summary with consistent wording across commands.
+pub fn status_summary_line(counts: &StatusCounts, ctx: &RenderContext) -> String {
+    let mut parts = Vec::new();
+    let p = &ctx.palette;
+    if counts.pass > 0 {
+        parts.push(p.good(format!("{} pass", counts.pass)));
+    }
+    if counts.fixed > 0 {
+        parts.push(p.good(format!("{} fixed", counts.fixed)));
+    }
+    if counts.failed > 0 {
+        parts.push(p.bad(format!("{} fail", counts.failed)));
+    }
+    if counts.error > 0 {
+        parts.push(p.bad(format!("{} error", counts.error)));
+    }
+    if counts.skipped > 0 {
+        parts.push(p.warn(format!("{} skipped", counts.skipped)));
+    }
+    if counts.planned > 0 {
+        parts.push(p.warn(format!("{} planned", counts.planned)));
+    }
+    format!(
+        "{} {}",
+        p.heading("Summary:"),
+        if parts.is_empty() {
+            p.dim("no rules").to_string()
+        } else {
+            parts.join(p.dim(" · ").as_str())
+        }
+    )
+}
+
+/// The exact command that fixes what failed, honouring the profile and a
+/// possible `--only` restriction.
+pub fn fix_hint(
+    records: &[RuleRecord],
+    profile: &str,
+    only: &[String],
+    ctx: &RenderContext,
+) -> String {
+    let failed: Vec<&str> = records
+        .iter()
+        .filter(|r| matches!(r.status, RuleStatus::Failed | RuleStatus::Error))
+        .map(|r| r.id.as_str())
+        .collect();
+    if failed.is_empty() {
+        return String::new();
+    }
+    let p = &ctx.palette;
+    let mut lines = Vec::new();
+    if only.is_empty() {
+        lines.push(format!(
+            "{} {}",
+            p.heading("Next step:"),
+            p.accent(format!(
+                "adarga apply --profile {profile} --only {}",
+                failed.join(" ")
+            ))
+        ));
+    } else {
+        lines.push(format!(
+            "{} {}",
+            p.heading("Next step:"),
+            p.accent(format!(
+                "adarga apply --profile {profile} --only {}",
+                only.join(" ")
+            ))
+        ));
+    }
+    lines.push(p.dim(format!(
+        "Preview the changes first with `adarga apply --dry-run`."
+    )));
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::RenderContext;
+
+    fn record(id: &str, status: RuleStatus, severity: &str) -> RuleRecord {
+        RuleRecord {
+            id: id.to_string(),
+            title: format!("Title of {id}"),
+            severity: severity.to_string(),
+            refs: adarga_core::Refs {
+                ens: "op.exp.8".to_string(),
+                cis: String::new(),
+                ccn_stic: String::new(),
+            },
+            status,
+            message: String::new(),
+            checks: Vec::new(),
+            post_checks: Vec::new(),
+            files: Vec::new(),
+            services: Vec::new(),
+            commands: Vec::new(),
+            warnings: Vec::new(),
+            rollback_supported: true,
+        }
+    }
+
+    fn counts() -> StatusCounts {
+        StatusCounts {
+            pass: 2,
+            fixed: 0,
+            failed: 1,
+            skipped: 0,
+            error: 0,
+            planned: 0,
+        }
+    }
+
+    #[test]
+    fn table_renders_headers_and_rows_without_ansi_when_plain() {
+        let ctx = RenderContext::plain();
+        let out = record_table(&[record("ssh.hardening", RuleStatus::Failed, "high")], &ctx);
+        assert!(out.contains("RULE"), "{out}");
+        assert!(out.contains("RESULT"));
+        assert!(out.contains("SEVERITY"));
+        assert!(out.contains("REFERENCES"));
+        assert!(out.contains("ssh.hardening"));
+        assert!(out.contains("FAIL"));
+        assert!(out.contains("ENS op.exp.8"));
+        assert!(
+            !out.contains('\u{1b}'),
+            "plain output must have no ANSI: {out}"
+        );
+    }
+
+    #[test]
+    fn table_wraps_to_context_width() {
+        let ctx = RenderContext::with_width(crate::ui::Palette::plain(), 80);
+        let out = record_table(
+            &[
+                record("updates.unattended_security", RuleStatus::Pass, "low"),
+                record("permissions.identity_files", RuleStatus::Failed, "medium"),
+            ],
+            &ctx,
+        );
+        for line in out.lines() {
+            let visible = strip_ansi(line);
+            assert!(
+                visible.chars().count() <= 80,
+                "line exceeds 80 columns: {visible:?}"
+            );
+        }
+    }
+
+    fn strip_ansi(line: &str) -> String {
+        let mut out = String::new();
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            if c == '\u{1b}' {
+                for c in chars.by_ref() {
+                    if c == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn summary_line_lists_all_non_zero_counts() {
+        let ctx = RenderContext::plain();
+        let line = status_summary_line(&counts(), &ctx);
+        assert!(line.contains("Summary:"), "{line}");
+        assert!(line.contains("2 pass"));
+        assert!(line.contains("1 fail"));
+        assert!(!line.contains("skipped"));
+    }
+
+    #[test]
+    fn summary_line_is_empty_for_no_rules() {
+        let ctx = RenderContext::plain();
+        let line = status_summary_line(
+            &StatusCounts {
+                pass: 0,
+                fixed: 0,
+                failed: 0,
+                skipped: 0,
+                error: 0,
+                planned: 0,
+            },
+            &ctx,
+        );
+        assert!(line.contains("no rules"), "{line}");
+    }
+
+    #[test]
+    fn fix_hint_names_the_failed_rule_ids() {
+        let ctx = RenderContext::plain();
+        let out = fix_hint(
+            &[record("ssh.hardening", RuleStatus::Failed, "high")],
+            "base",
+            &[],
+            &ctx,
+        );
+        assert!(
+            out.contains("adarga apply --profile base --only ssh.hardening"),
+            "{out}"
+        );
+        assert!(out.contains("--dry-run"));
+    }
+
+    #[test]
+    fn fix_hint_is_empty_when_everything_passed() {
+        let ctx = RenderContext::plain();
+        let out = fix_hint(
+            &[record("ssh.hardening", RuleStatus::Pass, "high")],
+            "base",
+            &[],
+            &ctx,
+        );
+        assert!(out.is_empty());
+    }
+}
