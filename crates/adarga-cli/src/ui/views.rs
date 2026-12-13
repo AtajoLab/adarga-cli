@@ -118,14 +118,15 @@ pub fn rules_list(rules: &[Rule], profiles: &[&str], ctx: &RenderContext) -> Str
     let mut out = table.trim_fmt();
     out.push('\n');
     let p = &ctx.palette;
+    let rule_count = format!(
+        "{} {}",
+        rules.len(),
+        if rules.len() == 1 { "rule" } else { "rules" }
+    );
     out.push_str(&format!(
         "{} {} · {} ({}): {}\n",
         p.heading("Summary:"),
-        format!(
-            "{} {}",
-            rules.len(),
-            if rules.len() == 1 { "rule" } else { "rules" }
-        ),
+        rule_count,
         if profiles.len() == 1 {
             "profile"
         } else {
@@ -149,7 +150,7 @@ fn or_dash(value: &str) -> &str {
 pub fn rules_show(rule: &Rule, ctx: &RenderContext) -> String {
     let p = &ctx.palette;
     let mut out = String::new();
-    out.push_str(&p.heading(&format!("{} — {}", rule.id, rule.title)));
+    out.push_str(&p.heading(format!("{} — {}", rule.id, rule.title)));
     out.push_str("\n\n");
     out.push_str(&kv_line("Severity", rule.severity.as_str(), p));
     if !rule.refs.ens.is_empty() {
@@ -230,7 +231,7 @@ pub fn rollback_results(
         for note in notes {
             out.push_str(&format!(
                 "\n  {} {note}",
-                ctx.palette.dim(&format!("{rule_id}:"))
+                ctx.palette.dim(format!("{rule_id}:"))
             ));
         }
     }

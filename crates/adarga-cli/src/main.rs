@@ -5,8 +5,8 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use adarga_core::{
-    apply, audit, latest_run_dir, load_config_table, render_run, rollback, run_dir,
-    selected_rule_ids, Profile, ResolvedProfile, Rule, RuleStatus, RunRecord,
+    audit, latest_run_dir, load_config_table, render_run, rollback, run_dir, selected_rule_ids,
+    Profile, ResolvedProfile, Rule, RuleStatus,
 };
 use anyhow::{anyhow, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
@@ -43,6 +43,9 @@ struct Cli {
     /// State root for run journals and locks.
     #[arg(long, global = true, default_value = DEFAULT_STATE_ROOT)]
     state_root: String,
+    /// Show the full error chain (for debugging).
+    #[arg(long, global = true)]
+    verbose: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -278,42 +281,31 @@ fn resolve_profile(workspace: &Workspace, name: &str) -> Result<ResolvedProfile>
     ResolvedProfile::resolve(&workspace.profiles, name).map_err(|e| anyhow!("{e}"))
 }
 
-/// One-line summary of a rule record for text output.
-fn record_line(record: &adarga_core::RuleRecord) -> String {
-    let mut refs = Vec::new();
-    if !record.refs.ens.is_empty() {
-        refs.push(format!("ENS {}", record.refs.ens));
-    }
-    if !record.refs.cis.is_empty() {
-        refs.push(format!("CIS {}", record.refs.cis));
-    }
-    if !record.refs.ccn_stic.is_empty() {
-        // Self-descriptive section string; no prefix.
-        refs.push(record.refs.ccn_stic.clone());
-    }
-    let refs = if refs.is_empty() {
-        String::new()
-    } else {
-        format!(" [{}]", refs.join(", "))
-    };
-    format!(
-        "[{}] {} ({}){} {}",
-        match record.status {
-            RuleStatus::Pass => "PASS",
-            RuleStatus::Fixed => "FIXED",
-            RuleStatus::Failed => "FAIL",
-            RuleStatus::Skipped => "SKIP",
-            RuleStatus::Error => "ERROR",
-            RuleStatus::Planned => "PLAN",
-        },
-        record.id,
-        record.severity,
-        refs,
-        record.title
-    )
+/// One checklist line for the interactive selection: sorted by rule
+/// category (the id prefix) so related rules cluster, with severity and
+/// ENS reference shown (S8).
+fn checklist_items(records: &[&adarga_core::RuleRecord], palette: &ui::Palette) -> Vec<String> {
+    let mut sorted: Vec<&adarga_core::RuleRecord> = records.to_vec();
+    let category =
+        |r: &adarga_core::RuleRecord| r.id.split('.').next().unwrap_or("other").to_string();
+    sorted.sort_by(|a, b| category(a).cmp(&category(b)).then_with(|| a.id.cmp(&b.id)));
+    sorted
+        .into_iter()
+        .map(|record| {
+            let mut meta = vec![palette.severity(&record.severity)];
+            if !record.refs.ens.is_empty() {
+                meta.push(format!("ENS {}", record.refs.ens));
+            }
+            format!("{} — {} [{}]", record.id, record.title, meta.join(" · "))
+        })
+        .collect()
 }
 
-fn print_audit_outcome(outcome: &adarga_core::AuditOutcome, format: &str) -> Result<()> {
+fn print_audit_outcome(
+    outcome: &adarga_core::AuditOutcome,
+    format: &str,
+    only: &[String],
+) -> Result<()> {
     match format {
         "json" => {
             let json = serde_json::to_string_pretty(outcome)
@@ -321,27 +313,55 @@ fn print_audit_outcome(outcome: &adarga_core::AuditOutcome, format: &str) -> Res
             println!("{json}");
         }
         "text" => {
-            for record in &outcome.records {
-                println!("{}", record_line(record));
-                if !record.message.is_empty() {
-                    for line in record.message.lines() {
-                        println!("  {line}");
-                    }
-                }
-                for warning in &record.warnings {
-                    println!("  warning: {warning}");
-                }
-            }
+            let ctx = ui::RenderContext::detect();
+            println!("{}", ui::records::record_table(&outcome.records, &ctx));
+            println!();
             let counts = adarga_core::count_statuses(&outcome.records);
-            println!(
-                "summary: {} pass, {} fixed, {} failed, {} skipped, {} errors, {} planned (profile `{}`)",
-                counts.pass, counts.fixed, counts.failed, counts.skipped, counts.error,
-                counts.planned, outcome.profile
-            );
+            println!("{}", ui::records::status_summary_line(&counts, &ctx));
+            // Detail lines for the records that need explanation keep the
+            // table itself scannable.
+            let details = detail_lines(&outcome.records, &ctx);
+            if !details.is_empty() {
+                println!();
+                println!("{}", details);
+            }
+            let only: Vec<String> = only.to_vec();
+            let hint = ui::records::fix_hint(&outcome.records, &outcome.profile, &only, &ctx);
+            if !hint.is_empty() {
+                println!();
+                println!("{hint}");
+            }
         }
         other => return Err(anyhow!("unknown format `{other}` (expected text or json)")),
     }
     Ok(())
+}
+
+/// Diagnostic messages of non-passing records, rendered under the table.
+fn detail_lines(records: &[adarga_core::RuleRecord], ctx: &ui::RenderContext) -> String {
+    use adarga_core::RuleStatus;
+    let p = &ctx.palette;
+    let mut out = String::new();
+    for record in records {
+        if matches!(record.status, RuleStatus::Pass | RuleStatus::Fixed) {
+            continue;
+        }
+        let mut lines: Vec<String> = Vec::new();
+        lines.extend(record.message.lines().map(|l| l.to_string()));
+        lines.extend(record.warnings.iter().map(|w| format!("warning: {w}")));
+        if lines.is_empty() {
+            continue;
+        }
+        out.push_str(&format!(
+            "  {} [{}]\n",
+            p.dim(&record.id),
+            p.status(record.status)
+        ));
+        for line in lines {
+            out.push_str(&format!("    {line}\n"));
+        }
+    }
+    out.trim_end().to_string()
 }
 
 /// Select the rules to apply for the checklist flow. Returns the rule ids
@@ -367,36 +387,21 @@ fn select_rules_to_apply(
         eprintln!("No TTY available for the rule checklist. Nothing was applied.");
         eprintln!("Non-compliant rules:");
         for record in &non_compliant {
-            eprintln!("  {}", record_line(record));
+            eprintln!("  {} — {}", record.id, record.title);
         }
         eprintln!(
             "Pass `--only <rule-id>` (repeatable) to apply specific rules, or `--yes` to apply every non-compliant rule."
         );
         return Ok(None);
     }
-    let items: Vec<String> = non_compliant
-        .iter()
-        .map(|r| {
-            let mut refs = String::new();
-            if !r.refs.ens.is_empty() {
-                refs.push_str(&format!(" · ENS {}", r.refs.ens));
-            }
-            if !r.refs.cis.is_empty() {
-                refs.push_str(&format!(" · CIS {}", r.refs.cis));
-            }
-            format!(
-                "{} — {} [{},{}]{}",
-                r.id,
-                r.title,
-                r.severity,
-                r.status_label_for_select(),
-                refs
-            )
-        })
-        .collect();
+    let items = checklist_items(&non_compliant, &ui::Palette::detect());
     let selection = dialoguer::MultiSelect::new()
-        .with_prompt("Select the rules to harden (space to toggle, enter to confirm)")
+        .with_prompt(format!(
+            "Select the rules to harden ({} non-compliant) — space: toggle · enter: confirm · ctrl+c: cancel",
+            non_compliant.len()
+        ))
         .items(&items)
+        .report(false)
         .interact()
         .map_err(|e| anyhow!("interactive selection failed: {e}"))?;
     if selection.is_empty() {
@@ -404,9 +409,13 @@ fn select_rules_to_apply(
         return Ok(None);
     }
     let ids = selected_rule_ids(&outcome.records, &selection).map_err(|e| anyhow!("{e}"))?;
-    println!("Selected rules:");
+    println!("Selected {} rule(s):", ids.len());
     for id in &ids {
-        println!("  {id}");
+        let record = non_compliant
+            .iter()
+            .find(|r| r.id == *id)
+            .expect("selected id comes from the checklist");
+        println!("  {} — {}", record.id, record.title);
     }
     let confirm = dialoguer::Confirm::new()
         .with_prompt(format!(
@@ -421,21 +430,6 @@ fn select_rules_to_apply(
         return Ok(None);
     }
     Ok(Some(ids))
-}
-
-fn apply_outcome_to_run_record(outcome: &adarga_core::ApplyOutcome) -> RunRecord {
-    RunRecord {
-        run_id: outcome
-            .run_id
-            .clone()
-            .unwrap_or_else(|| "dry-run".to_string()),
-        started_at: "see manifest".to_string(),
-        finished_at: String::new(),
-        profile: outcome.profile.clone(),
-        dry_run: outcome.dry_run,
-        rolled_back: false,
-        rules: outcome.records.clone(),
-    }
 }
 
 fn resolve_run_dir(state_root: &str, requested: Option<&str>) -> Result<String> {
@@ -457,11 +451,54 @@ fn main() {
     let code = match run(&cli) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("error: {error:#}");
+            print_error(&error, cli.verbose);
             EXIT_INTERNAL
         }
     };
     std::process::exit(code);
+}
+
+/// Consistent error output (S10): one clear sentence on stderr plus a
+/// hint; the full chain only with `--verbose`.
+fn print_error(error: &anyhow::Error, verbose: bool) {
+    if verbose {
+        eprintln!("error: {error:?}");
+        return;
+    }
+    eprintln!("error: {error}");
+    match error_hint(error) {
+        Some(hint) => eprintln!("hint: {hint}"),
+        None => eprintln!("hint: re-run with --verbose for the full error chain"),
+    }
+}
+
+/// Actionable hints for the errors users actually hit.
+fn error_hint(error: &anyhow::Error) -> Option<String> {
+    if let Some(adarga_core::EngineError::NotRoot) = error.downcast_ref() {
+        return Some(
+            "apply needs root; re-run with `sudo adarga apply ...`, or use `adarga audit` for a read-only check"
+                .to_string(),
+        );
+    }
+    let message = error.to_string();
+    if message.starts_with("no runs recorded") {
+        return Some("run `adarga apply` first; it records the run journal".to_string());
+    }
+    if message.starts_with("unknown rule") {
+        return Some("list every rule with `adarga rules list`".to_string());
+    }
+    if message.starts_with("unknown format") {
+        return Some(
+            "supported formats: text, json (audit/doctor/verify), html, json (report)".to_string(),
+        );
+    }
+    if message.starts_with("unknown profile") {
+        return Some("supported profiles: base, container-host".to_string());
+    }
+    if message.starts_with("parsing profile") || message.starts_with("loading host configuration") {
+        return Some("check the TOML syntax of your --config / --rules-dir files".to_string());
+    }
+    None
 }
 
 fn run(cli: &Cli) -> Result<i32> {
@@ -490,7 +527,7 @@ fn run(cli: &Cli) -> Result<i32> {
                 &workspace.config,
                 only_opt.as_deref(),
             )?;
-            print_audit_outcome(&outcome, format)?;
+            print_audit_outcome(&outcome, format, only)?;
             Ok(if outcome.all_passed() {
                 EXIT_OK
             } else {
@@ -519,7 +556,7 @@ fn run(cli: &Cli) -> Result<i32> {
                 &workspace.config,
                 (!only.is_empty()).then(|| only.clone()).as_deref(),
             )?;
-            print_audit_outcome(&audit_outcome, "text")?;
+            print_audit_outcome(&audit_outcome, "text", only)?;
             let non_compliant = audit_outcome.non_compliant();
             if non_compliant.is_empty() {
                 println!("All rules are compliant. Nothing to apply.");
@@ -534,23 +571,34 @@ fn run(cli: &Cli) -> Result<i32> {
                     only: (!only.is_empty()).then(|| only.clone()),
                     state_root: cli.state_root.clone(),
                 };
-                let outcome = apply(
+                let outcome = adarga_core::apply(
                     &system,
                     &workspace.rules,
                     &resolved,
                     &workspace.config,
                     &options,
                 )?;
+                let ctx = ui::RenderContext::detect();
+                let planned: Vec<adarga_core::RuleRecord> = outcome
+                    .records
+                    .iter()
+                    .filter(|r| r.status == RuleStatus::Planned)
+                    .cloned()
+                    .collect();
                 println!();
-                println!("Dry-run plan (nothing was changed):");
-                for record in &outcome.records {
-                    if record.status == RuleStatus::Planned {
-                        println!("{}", record_line(record));
-                        for line in record.message.lines() {
-                            println!("  {line}");
-                        }
-                    }
+                println!(
+                    "{}",
+                    ctx.palette.heading("Dry-run plan (nothing was changed):")
+                );
+                println!("{}", ui::records::record_table(&planned, &ctx));
+                let details = detail_lines(&planned, &ctx);
+                if !details.is_empty() {
+                    println!();
+                    println!("{details}");
                 }
+                println!();
+                let counts = adarga_core::count_statuses(&outcome.records);
+                println!("{}", ui::records::status_summary_line(&counts, &ctx));
                 return Ok(EXIT_OK);
             }
 
@@ -564,18 +612,55 @@ fn run(cli: &Cli) -> Result<i32> {
                 only: Some(ids),
                 state_root: cli.state_root.clone(),
             };
-            let outcome = apply(
+            // Per-rule progress (rule name, plan / act / verify phases)
+            // while the engine runs — only on a TTY.
+            let bar = if std::io::stdout().is_terminal() {
+                let bar = indicatif::ProgressBar::new(non_compliant.len() as u64);
+                bar.set_style(
+                    indicatif::ProgressStyle::default_bar()
+                        .template("[{elapsed}] {bar:30} {pos}/{len} {msg}")
+                        .expect("valid template"),
+                );
+                bar
+            } else {
+                indicatif::ProgressBar::hidden()
+            };
+            let progress = |event: adarga_core::ProgressEvent| {
+                use adarga_core::{Phase, ProgressEvent};
+                match &event {
+                    ProgressEvent::PhaseStart {
+                        rule_id,
+                        phase,
+                        index,
+                        total,
+                    } => {
+                        bar.set_length(*total as u64);
+                        let phase_label = match phase {
+                            Phase::Audit => "planning",
+                            Phase::Act => "applying",
+                            Phase::Verify => "verifying",
+                        };
+                        bar.set_message(format!("{rule_id} ({phase_label})"));
+                        let _ = index;
+                    }
+                    ProgressEvent::RuleDone { .. } => bar.inc(1),
+                }
+            };
+            let outcome = adarga_core::apply_with_progress(
                 &system,
                 &workspace.rules,
                 &resolved,
                 &workspace.config,
                 &options,
+                Some(&progress),
             )?;
+            bar.finish_and_clear();
+            let ctx = ui::RenderContext::detect();
             println!();
-            println!(
-                "{}",
-                render_run(&apply_outcome_to_run_record(&outcome), "text")?
-            );
+            println!("{}", ui::records::record_table(&outcome.records, &ctx));
+            println!();
+            let counts = adarga_core::count_statuses(&outcome.records);
+            println!("{}", ui::records::status_summary_line(&counts, &ctx));
             if let Some(run_id) = &outcome.run_id {
                 println!("Run journal: {}/runs/{run_id}", cli.state_root);
                 println!("Evidence: adarga report --run {run_id}");
@@ -613,7 +698,7 @@ fn run(cli: &Cli) -> Result<i32> {
                 &workspace.config,
                 Some(&only),
             )?;
-            print_audit_outcome(&outcome, format)?;
+            print_audit_outcome(&outcome, format, &[])?;
             Ok(if outcome.all_passed() {
                 EXIT_OK
             } else {
@@ -638,17 +723,8 @@ fn run(cli: &Cli) -> Result<i32> {
             );
             let results =
                 rollback(&system, &record).map_err(|e| anyhow!("rollback failed: {e}"))?;
-            for (rule_id, outcome, notes) in &results {
-                let label = match outcome {
-                    adarga_core::RollbackOutcome::Reverted => "REVERTED",
-                    adarga_core::RollbackOutcome::PartiallyReverted => "PARTIAL",
-                    adarga_core::RollbackOutcome::NothingToDo => "NOTHING",
-                };
-                println!("[{label}] {rule_id}");
-                for note in notes {
-                    println!("  {note}");
-                }
-            }
+            let ctx = ui::RenderContext::detect();
+            println!("{}", ui::views::rollback_results(&results, &ctx));
             adarga_core::mark_rolled_back(&system, &dir, &record)
                 .map_err(|e| anyhow!("marking run rolled back: {e}"))?;
             println!(
@@ -725,24 +801,6 @@ fn applied_rule_ids(system: &adarga_core::RealSystem, state_root: &str) -> Resul
         }
     }
     Ok(ids)
-}
-
-/// Extra display helper used only by the checklist formatting.
-trait StatusLabel {
-    fn status_label_for_select(&self) -> &'static str;
-}
-
-impl StatusLabel for adarga_core::RuleRecord {
-    fn status_label_for_select(&self) -> &'static str {
-        match self.status {
-            RuleStatus::Pass => "pass",
-            RuleStatus::Fixed => "fixed",
-            RuleStatus::Failed => "fail",
-            RuleStatus::Skipped => "skip",
-            RuleStatus::Error => "error",
-            RuleStatus::Planned => "planned",
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1128,31 +1186,60 @@ type = "swap_report"
 "#;
 
     #[test]
-    fn selection_helpers_format_records() {
-        let record = adarga_core::RuleRecord {
-            id: "test.rule".to_string(),
-            title: "Test rule".to_string(),
-            severity: "high".to_string(),
+    fn checklist_items_group_by_category_and_show_meta() {
+        let make = |id: &str, title: &str, severity: &str, ens: &str| adarga_core::RuleRecord {
+            id: id.to_string(),
+            title: title.to_string(),
+            severity: severity.to_string(),
             refs: adarga_core::Refs {
-                ens: "op.exp.8".to_string(),
+                ens: ens.to_string(),
                 cis: String::new(),
                 ccn_stic: String::new(),
             },
             status: RuleStatus::Failed,
-            message: "missing file".to_string(),
+            message: String::new(),
             checks: Vec::new(),
             post_checks: Vec::new(),
             files: Vec::new(),
             services: Vec::new(),
             commands: Vec::new(),
-            warnings: vec!["one warning".to_string()],
+            warnings: Vec::new(),
             rollback_supported: true,
         };
-        let line = record_line(&record);
+        let records = vec![
+            make("ssh.hardening", "SSH hardening", "high", "op.acc.6"),
+            make("banner.legal", "Legal banner", "low", ""),
+            make("ssh.other", "SSH other", "medium", ""),
+        ];
+        let refs: Vec<&adarga_core::RuleRecord> = records.iter().collect();
+        let items = checklist_items(&refs, &ui::Palette::plain());
+        assert_eq!(items.len(), 3, "{items:?}");
+        // Categories cluster: banner.* before ssh.*.
         assert!(
-            line.starts_with("[FAIL] test.rule (high) [ENS op.exp.8]"),
-            "{line}"
+            items[0].starts_with("banner.legal — Legal banner [low]"),
+            "{items:?}"
         );
-        assert!(line.contains("Test rule"));
+        assert!(
+            items[1].starts_with("ssh.hardening — SSH hardening [high · ENS op.acc.6]"),
+            "{items:?}"
+        );
+        assert!(
+            items[2].starts_with("ssh.other — SSH other [medium]"),
+            "{items:?}"
+        );
+    }
+    #[test]
+    fn error_hints_cover_the_common_failures() {
+        let not_root = anyhow::Error::new(adarga_core::EngineError::NotRoot);
+        assert!(error_hint(&not_root).unwrap().contains("sudo"));
+
+        let no_runs = anyhow!("no runs recorded under /var/lib/adarga");
+        assert!(error_hint(&no_runs).unwrap().contains("adarga apply"));
+
+        let unknown_rule = anyhow!("unknown rule `nope` (see `adarga rules list`)");
+        assert!(error_hint(&unknown_rule).unwrap().contains("rules list"));
+
+        let other = anyhow!("something unexpected");
+        assert!(error_hint(&other).is_none());
     }
 }

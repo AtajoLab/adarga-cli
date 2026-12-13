@@ -40,13 +40,8 @@ impl Palette {
     }
 
     /// Force colour off (tests, non-TTY).
-    pub fn plain() -> Self {
+    pub(crate) fn plain() -> Self {
         Self { color: false }
-    }
-
-    /// Force colour on (tests that assert on ANSI codes).
-    pub fn colored() -> Self {
-        Self { color: true }
     }
 
     pub fn enabled(&self) -> bool {
@@ -149,24 +144,23 @@ impl RenderContext {
     /// 80 columns otherwise.
     pub fn detect() -> Self {
         let palette = Palette::detect();
-        let width = if palette.enabled() {
-            crossterm::terminal::size()
-                .map(|(w, _)| w.min(MAX_WIDTH))
-                .unwrap_or(FALLBACK_WIDTH)
-        } else {
-            FALLBACK_WIDTH
-        };
-        Self { palette, width }
+        if !palette.enabled() {
+            return Self::plain();
+        }
+        let width = crossterm::terminal::size()
+            .map(|(w, _)| w.min(MAX_WIDTH))
+            .unwrap_or(FALLBACK_WIDTH);
+        Self::with_width(palette, width)
     }
 
-    pub fn plain() -> Self {
+    pub(crate) fn plain() -> Self {
         Self {
             palette: Palette::plain(),
             width: FALLBACK_WIDTH,
         }
     }
 
-    pub fn with_width(palette: Palette, width: u16) -> Self {
+    pub(crate) fn with_width(palette: Palette, width: u16) -> Self {
         Self {
             palette,
             width: width.clamp(40, MAX_WIDTH),
@@ -203,7 +197,7 @@ mod tests {
 
     #[test]
     fn colored_palette_emits_ansi() {
-        let p = Palette::colored();
+        let p = Palette { color: true };
         assert!(p.good("PASS").contains('\u{1b}'));
         assert!(p.bad("FAIL").contains('\u{1b}'));
         assert!(p.warn("SKIP").contains('\u{1b}'));
@@ -224,7 +218,7 @@ mod tests {
 
     #[test]
     fn severity_colour_depends_on_level() {
-        let p = Palette::colored();
+        let p = Palette { color: true };
         assert!(p.severity("high").contains('\u{1b}'));
         assert!(p.severity("medium").contains('\u{1b}'));
         assert!(p.severity("low").contains('\u{1b}'));

@@ -12,17 +12,15 @@ use comfy_table::{Cell, Color, ContentArrangement, Table};
 
 use super::{refs_short, RenderContext};
 
-/// Column headers of the record table.
-const HEADERS: [&str; 5] = ["RULE", "RESULT", "SEVERITY", "TITLE", "REFERENCES"];
+/// Column headers of the record table. Severity shares the result column
+/// (`FAIL · high`) so the table fits an 80-column terminal.
+const HEADERS: [&str; 4] = ["RULE", "RESULT", "TITLE", "REFERENCES"];
 
-fn severity_cell_color(severity: &str) -> Option<Color> {
-    match severity {
-        "high" => Some(Color::Red),
-        "medium" => Some(Color::Yellow),
-        "low" => Some(Color::Blue),
-        _ => None,
-    }
-}
+/// Fixed widths for the columns that must never wrap: the longest rule
+/// id (`kernel.disable_unused_modules`) needs 30 characters, the longest
+/// result+severity cell (`ERROR · medium`) 13.
+const RULE_WIDTH: u16 = 31;
+const RESULT_WIDTH: u16 = 15;
 
 fn status_cell_color(status: RuleStatus) -> Color {
     match status {
@@ -42,19 +40,24 @@ pub fn record_table(records: &[RuleRecord], ctx: &RenderContext) -> String {
     table
         .set_content_arrangement(ContentArrangement::Dynamic)
         .set_width(ctx.width)
-        .load_style(comfy_table::presets::UTF8_FULL_CONDENSED)
-        .set_header(HEADERS);
+        .load_style(comfy_table::presets::UTF8_HORIZONTAL_ONLY)
+        .set_header(HEADERS)
+        .set_constraints([
+            comfy_table::ColumnConstraint::Absolute(comfy_table::Width::Fixed(RULE_WIDTH)),
+            comfy_table::ColumnConstraint::Absolute(comfy_table::Width::Fixed(RESULT_WIDTH)),
+        ]);
     for record in records {
-        let status = Cell::new(super::status_label(record.status))
+        let result = format!(
+            "{} - {}",
+            super::status_label(record.status),
+            record.severity
+        );
+        let status = Cell::new(result)
             .fg(status_cell_color(record.status))
             .set_alignment(comfy_table::CellAlignment::Center);
-        let severity = severity_cell_color(&record.severity)
-            .map(|color| Cell::new(&record.severity).fg(color))
-            .unwrap_or_else(|| Cell::new(&record.severity));
         table.add_row([
             Cell::new(&record.id),
             status,
-            severity,
             Cell::new(&record.title),
             Cell::new(refs_short(&record.refs)),
         ]);
@@ -132,9 +135,7 @@ pub fn fix_hint(
             ))
         ));
     }
-    lines.push(p.dim(format!(
-        "Preview the changes first with `adarga apply --dry-run`."
-    )));
+    lines.push(p.dim("Preview the changes first with `adarga apply --dry-run`."));
     lines.join("\n")
 }
 
@@ -182,10 +183,9 @@ mod tests {
         let out = record_table(&[record("ssh.hardening", RuleStatus::Failed, "high")], &ctx);
         assert!(out.contains("RULE"), "{out}");
         assert!(out.contains("RESULT"));
-        assert!(out.contains("SEVERITY"));
         assert!(out.contains("REFERENCES"));
         assert!(out.contains("ssh.hardening"));
-        assert!(out.contains("FAIL"));
+        assert!(out.contains("FAIL - high"));
         assert!(out.contains("ENS op.exp.8"));
         assert!(
             !out.contains('\u{1b}'),
