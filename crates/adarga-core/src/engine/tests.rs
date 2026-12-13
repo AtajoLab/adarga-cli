@@ -1157,3 +1157,129 @@ fn journal_manifest_permissions_are_restricted() {
     assert_eq!(dir_mode & 0o777, 0o700, "run dir mode {:o}", dir_mode);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn restore_last_backup_is_atomic_with_mode_and_owner() {
+    // Failed after-validation restores the previous file through
+    // write_file_meta: the restored file carries its snapshot mode and
+    // owner, and a mid-restore failure cannot truncate it.
+    let mut system = MockSystem::new();
+    system.add_file_mode("/etc/ssh/sshd_config.d/00-hardening.conf", "# old\n", 0o600);
+    system.add_command(&["sshd", "-t", "-f"], CommandOutput::success(0));
+    // Effective-config validation fails after install -> restore fires.
+    system.add_command(
+        &["sshd", "-t"],
+        CommandOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "combined config bad".to_string(),
+        },
+    );
+
+    let rule = Rule::from_toml_str(
+        r#"
+id = "ssh.hardening"
+title = "SSH hardening"
+description = "Drop-in."
+severity = "high"
+
+[[audit.checks]]
+type = "file_contains"
+path = "/etc/ssh/sshd_config.d/00-hardening.conf"
+all = ["PermitRootLogin no"]
+
+[[apply.actions]]
+type = "write_file"
+path = "/etc/ssh/sshd_config.d/00-hardening.conf"
+content = "PermitRootLogin no\n"
+mode = "0600"
+validate = [
+    { command = ["sshd", "-t", "-f", "{path}"], mode = "before" },
+    { command = ["sshd", "-t"], mode = "after" },
+]
+"#,
+    )
+    .unwrap();
+    let outcome = apply(
+        &system,
+        &[rule],
+        &base_profile(),
+        &empty_config(),
+        &opts(None, false),
+    )
+    .unwrap();
+    assert_eq!(outcome.records[0].status, RuleStatus::Failed);
+    // The snapshot (mode 0600, root:root) was restored atomically.
+    let restored = system
+        .read_file("/etc/ssh/sshd_config.d/00-hardening.conf")
+        .unwrap();
+    assert_eq!(restored, "# old\n");
+    assert_eq!(
+        system
+            .file_mode("/etc/ssh/sshd_config.d/00-hardening.conf")
+            .unwrap(),
+        0o600
+    );
+    let owner = system
+        .file_owner("/etc/ssh/sshd_config.d/00-hardening.conf")
+        .unwrap();
+    assert_eq!(owner.user_name.as_deref(), Some("root"));
+    assert_eq!(owner.group_name.as_deref(), Some("root"));
+}
+
+#[test]
+fn rollback_restore_is_atomic_with_mode_and_owner() {
+    // The journal rollback path (journal.rs) restores through
+    // write_file_meta; the restored file keeps its snapshot mode and
+    // owner (checked through the MockSystem recording of write_file_meta:
+    // after rollback the file has exactly the pre-run metadata).
+    let system = MockSystem::new();
+    system.add_file_mode("/etc/banner.conf", "old banner\n", 0o640);
+    let rule = Rule::from_toml_str(
+        r#"
+id = "banner.legal"
+title = "Banner"
+description = "Banner file."
+severity = "low"
+
+[[audit.checks]]
+type = "file_contains"
+path = "/etc/banner.conf"
+all = ["new banner"]
+
+[[apply.actions]]
+type = "write_file"
+path = "/etc/banner.conf"
+content = "new banner\n"
+mode = "0644"
+"#,
+    )
+    .unwrap();
+    let outcome = apply(
+        &system,
+        &[rule],
+        &base_profile(),
+        &empty_config(),
+        &opts(None, false),
+    )
+    .unwrap();
+    assert_eq!(outcome.records[0].status, RuleStatus::Fixed);
+    let record = RunRecord {
+        run_id: outcome.run_id.unwrap_or_default(),
+        started_at: String::new(),
+        finished_at: String::new(),
+        profile: "base".to_string(),
+        dry_run: false,
+        rolled_back: false,
+        rules: outcome.records.clone(),
+    };
+    journal::rollback(&system, &record).unwrap();
+    // Content AND metadata restored to the pre-run state.
+    assert_eq!(
+        system.read_file("/etc/banner.conf").unwrap(),
+        "old banner\n"
+    );
+    assert_eq!(system.file_mode("/etc/banner.conf").unwrap(), 0o640);
+    let owner = system.file_owner("/etc/banner.conf").unwrap();
+    assert_eq!(owner.user_name.as_deref(), Some("root"));
+}

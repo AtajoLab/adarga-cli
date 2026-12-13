@@ -1396,14 +1396,16 @@ fn restore_last_backup(system: &dyn System, record: &RuleRecord) -> Result<(), E
         return Ok(());
     };
     if backup.existed {
+        // Atomic restore: mode and owner from the snapshot are re-applied
+        // on the descriptor before the rename, so the restored file is
+        // never briefly visible with umask permissions or truncated.
         let content = backup.content.clone().unwrap_or_default();
-        system.write_file(&backup.path, &content)?;
-        if let Some(mode) = backup.mode {
-            system.set_file_mode(&backup.path, mode)?;
-        }
-        if let (Some(owner), Some(group)) = (&backup.owner, &backup.group) {
-            system.set_file_owner(&backup.path, owner, group)?;
-        }
+        system.write_file_meta(
+            &backup.path,
+            &content,
+            backup.mode,
+            backup.owner.as_deref().zip(backup.group.as_deref()),
+        )?;
     } else {
         let _ = system.remove_file(&backup.path);
     }

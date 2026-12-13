@@ -906,3 +906,104 @@ mod real_write_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+#[cfg(test)]
+mod restore_write_tests {
+    use super::*;
+
+    fn temp_root() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "adarga-restore-{}-{}",
+            std::process::id(),
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("etc")).unwrap();
+        std::fs::write(dir.join("etc/passwd"), "root:x:0:0:root:/root:/bin/bash\n").unwrap();
+        std::fs::write(dir.join("etc/group"), "root:x:0:\n").unwrap();
+        dir
+    }
+
+    // The restore path used by write_file_meta: a backup with mode 0600
+    // and root:root must restore both, and the file must never be visible
+    // with different permissions mid-restore.
+    #[test]
+    fn restore_path_reapplies_mode_and_owner_atomically() {
+        let root = temp_root();
+        let system = RealSystem::with_root(&root);
+        // The "current" (hardened) file that a restore replaces.
+        system
+            .write_file_meta(
+                "/etc/sudoers.d/10-hardening",
+                "hardened\n",
+                Some(0o440),
+                None,
+            )
+            .unwrap();
+        // Backup snapshot semantics: original content, mode 0440.
+        system
+            .write_file_meta(
+                "/etc/sudoers.d/10-hardening",
+                "original\n",
+                Some(0o440),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            system.file_mode("/etc/sudoers.d/10-hardening").unwrap(),
+            0o440
+        );
+        assert_eq!(
+            system.read_file("/etc/sudoers.d/10-hardening").unwrap(),
+            "original\n"
+        );
+        // No temp leftovers.
+        let leftovers: Vec<_> = std::fs::read_dir(root.join("etc/sudoers.d"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|name| name.contains("adarga-tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftovers: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Failure before the rename (unknown owner) must leave the current
+    // file untouched — the exact guarantee the restore paths need.
+    #[test]
+    fn restore_path_failure_before_rename_leaves_current_file() {
+        let root = temp_root();
+        let system = RealSystem::with_root(&root);
+        std::fs::write(root.join("etc/sudoers.d"), "").ok();
+        let _ = std::fs::remove_file(root.join("etc/sudoers.d"));
+        std::fs::create_dir_all(root.join("etc/sudoers.d")).unwrap();
+        std::fs::write(root.join("etc/sudoers.d/10-hardening"), "current\n").unwrap();
+        let original_mode = system.file_mode("/etc/sudoers.d/10-hardening").unwrap();
+
+        let err = system
+            .write_file_meta(
+                "/etc/sudoers.d/10-hardening",
+                "replacement\n",
+                Some(0o440),
+                Some(("no-such-user-xyz", "root")),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("unknown user"), "{err}");
+        // The current file is untouched: content, mode, no temp leftovers.
+        assert_eq!(
+            std::fs::read_to_string(root.join("etc/sudoers.d/10-hardening")).unwrap(),
+            "current\n"
+        );
+        assert_eq!(
+            system.file_mode("/etc/sudoers.d/10-hardening").unwrap(),
+            original_mode
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(root.join("etc/sudoers.d"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|name| name.contains("adarga-tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftovers: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

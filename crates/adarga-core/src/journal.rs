@@ -311,15 +311,23 @@ pub fn rollback(
                 // Content may be absent: protected paths (shadow, gshadow,
                 // sudoers, private keys) never had content recorded, and
                 // metadata-only snapshots intentionally carry none. Restore
-                // only the recorded metadata in that case.
+                // only the recorded metadata in that case. Content restores
+                // are atomic: mode and owner from the snapshot are re-applied
+                // on the descriptor before the rename (N4).
                 if let Some(content) = &backup.content {
-                    system.write_file(&backup.path, content)?;
-                }
-                if let Some(mode) = backup.mode {
-                    system.set_file_mode(&backup.path, mode)?;
-                }
-                if let (Some(owner), Some(group)) = (&backup.owner, &backup.group) {
-                    system.set_file_owner(&backup.path, owner, group)?;
+                    system.write_file_meta(
+                        &backup.path,
+                        content,
+                        backup.mode,
+                        backup.owner.as_deref().zip(backup.group.as_deref()),
+                    )?;
+                } else {
+                    if let Some(mode) = backup.mode {
+                        system.set_file_mode(&backup.path, mode)?;
+                    }
+                    if let (Some(owner), Some(group)) = (&backup.owner, &backup.group) {
+                        system.set_file_owner(&backup.path, owner, group)?;
+                    }
                 }
                 let note = if backup.content_protected {
                     format!(
