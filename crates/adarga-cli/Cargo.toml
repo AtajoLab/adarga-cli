@@ -1,0 +1,21 @@
+[package]
+name = "adarga-cli"
+description = "adarga: idempotent, standards-referenced Linux server hardening CLI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "adarga"
+path = "src/main.rs"
+
+[dependencies]
+adarga-core = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+clap_complete = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
