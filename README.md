@@ -14,6 +14,29 @@ adarga apply               # audit, then an interactive rule checklist
 adarga report --out report.html
 ```
 
+## Install and run
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/AtajoLab/adarga-cli/main/install.sh | sudo sh
+```
+
+Or build from source:
+
+```sh
+cargo install --git https://github.com/AtajoLab/adarga-cli adarga
+```
+
+Then run:
+
+```sh
+sudo adarga doctor
+sudo adarga audit
+sudo adarga apply
+sudo adarga report --run <id> --format html
+```
+
+`apply` only changes what you select in the interactive checklist, and every run can be undone with `sudo adarga rollback --run <id>`.
+
 ## Why
 
 The owner deploys Ubuntu servers for its applications and hardened each one by
@@ -40,24 +63,12 @@ default. `adarga` replaces it with a controlled, idempotent, auditable CLI:
   and an HTML/JSON report listing every rule with its standard references
   and result — suitable evidence for public-sector clients.
 
-## Install
+## Release assets
 
-Download a release binary (statically linked with musl, no runtime
-dependencies on the server):
-
-```sh
-curl -LO https://github.com/AtajoLab/adarga-cli/releases/latest/download/adarga-x86_64-linux
-install -m 0755 adarga-x86_64-linux /usr/local/bin/adarga
-```
-
-Or build from source:
-
-```sh
-cargo install --git https://github.com/AtajoLab/adarga-cli
-```
-
-Static musl binaries for `x86_64` and `aarch64` are attached to each GitHub
-release by CI.
+Static musl binaries for `x86_64` and `aarch64`, `.deb` packages and a
+`SHA256SUMS` file are attached to each GitHub release by CI; a container
+image is published to `ghcr.io/atajolab/adarga-cli`. See
+[Releases](#releases) below.
 
 ## Quick start
 
@@ -219,6 +230,51 @@ The `container-host` profile extends `base`: keeps `ip_forward` enabled,
 keeps `squashfs` loaded (snap tooling), and leaves the trusted interface to
 the config. Rule 16 of the reference list (swap) is an audit-only rule, as
 agreed; LUKS volume creation is a roadmap item.
+
+## Releases
+
+A version is produced automatically from merged pull requests:
+
+1. PRs with Conventional Commit titles (`feat:`, `fix:`, …) are merged into
+   `main`.
+2. [release-please](https://github.com/googleapis/release-please) opens or
+   updates a **release PR** that bumps the version in the workspace
+   `Cargo.toml`, `CHANGELOG.md` and the default version handling in
+   `install.sh`.
+3. Merging the release PR creates a `v<MAJOR>.<MINOR>.<PATCH>` tag and the
+   GitHub Release notes.
+4. The tag triggers the Release workflow, which builds static musl binaries
+   for x86_64 and aarch64, packages them as `.deb` (`adarga_<version>_amd64`
+   and `adarga_<version>_arm64`, binary at `/usr/local/bin/adarga`), computes
+   `SHA256SUMS`, attaches all of them to the GitHub Release (re-running for
+   the same tag updates the same release, never duplicating), and pushes a
+   minimal container image to `ghcr.io/atajolab/adarga-cli` tagged with both
+   the version (e.g. `0.1.1`) and `latest`.
+
+Known limitation (documented, no secrets used): a tag created by
+release-please with the built-in `GITHUB_TOKEN` does not start other
+workflows (GitHub prevents workflow chaining through `GITHUB_TOKEN`). Tags
+pushed manually (`git push origin v0.1.1`) always trigger the Release
+workflow; for release-please-created tags the Release workflow can be run
+manually via its `workflow_dispatch` input, or the owner may later add a PAT
+secret if they accept the trade-off.
+
+Install from a `.deb`:
+
+```sh
+sudo dpkg -i adarga_0.1.0_amd64.deb
+```
+
+Run the container image:
+
+```sh
+docker run --rm ghcr.io/atajolab/adarga-cli:latest doctor
+docker run --rm -v /etc:/host-etc ghcr.io/atajolab/adarga-cli:latest audit --rules-dir /host-etc/adarga-rules
+```
+
+(The container image contains only the binary; auditing the host from a
+container is limited to `--rules-dir` setups — prefer the `.deb`,
+`install.sh` or `cargo install` on servers.)
 
 ## Roadmap
 

@@ -1,0 +1,27 @@
+name: release-please
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: googleapis/release-please-action@v4
+        with:
+          # GITHUB_TOKEN-created events do not trigger other workflows
+          # (GitHub docs: "Triggering a workflow from a workflow"); the tag
+          # created by release-please via GITHUB_TOKEN therefore does NOT
+          # start the Release workflow automatically. This is the documented
+          # limitation of a GITHUB_TOKEN-only setup; no PAT is used in this
+          # repository. Documented workaround: the Release workflow also
+          # exposes workflow_dispatch (see release.yml) so the tag can be
+          # started manually, OR the repository owner may later add a PAT
+          # secret if they accept the trade-off. Tags pushed by a human
+          # (`git push origin v0.1.1`) always trigger the Release workflow.
+          token: ${{ github.token }}
