@@ -14,7 +14,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust toolchain (pinned by rust-toolchain.toml)
-        run: rustup show active-toolchain
+        run: |
+          rustup toolchain install "$(awk -F'"' '/^channel/{print $2}' rust-toolchain.toml)"
+          rustup component add rustfmt clippy
+          rustup default "$(awk -F'"' '/^channel/{print $2}' rust-toolchain.toml)"
       - name: Format
         run: cargo fmt --check
       - name: Clippy
