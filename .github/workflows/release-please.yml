@@ -7,12 +7,14 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  actions: write
 
 jobs:
   release-please:
     runs-on: ubuntu-latest
     steps:
-      - uses: googleapis/release-please-action@8b8fd2cc23b2e18957157a9d923d75aa0c6f6ad5  # v4.3.0
+      - id: release
+        uses: googleapis/release-please-action@8b8fd2cc23b2e18957157a9d923d75aa0c6f6ad5  # v4.3.0
         with:
           # GITHUB_TOKEN-created events do not trigger other workflows
           # (GitHub docs: "Triggering a workflow from a workflow"); the tag
@@ -25,3 +27,16 @@ jobs:
           # secret if they accept the trade-off. Tags pushed by a human
           # (`git push origin v0.1.1`) always trigger the Release workflow.
           token: ${{ github.token }}
+
+      # A tag created with GITHUB_TOKEN does not start the Release workflow
+      # through `on: push`, but a workflow_dispatch API call with the same
+      # token does (it only needs actions: write). Chain the build here so a
+      # merged release PR publishes without manual steps or extra secrets.
+      - name: Start the Release workflow for the new tag
+        if: ${{ steps.release.outputs.release_created == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag_name }}
+        run: |
+          gh workflow run release.yml --ref main -f tag="$RELEASE_TAG"
+          echo "Release workflow dispatched for $RELEASE_TAG"
