@@ -238,9 +238,8 @@ A version is produced automatically from merged pull requests:
 1. PRs with Conventional Commit titles (`feat:`, `fix:`, …) are merged into
    `main`.
 2. [release-please](https://github.com/googleapis/release-please) opens or
-   updates a **release PR** that bumps the version in the workspace
-   `Cargo.toml`, `CHANGELOG.md` and the default version handling in
-   `install.sh`.
+   updates a **release PR** that bumps the shared version in the workspace
+   `Cargo.toml` and regenerates `CHANGELOG.md`.
 3. Merging the release PR creates a `v<MAJOR>.<MINOR>.<PATCH>` tag and the
    GitHub Release notes.
 4. The tag triggers the Release workflow, which builds static musl binaries
