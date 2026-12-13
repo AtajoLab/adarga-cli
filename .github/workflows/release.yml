@@ -114,7 +114,8 @@ jobs:
           TAG="${{ needs.resolve-tag.outputs.tag }}"
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
             --pattern "adarga-x86_64-unknown-linux-musl" --dir image
-          chmod 0755 image/adarga-x86_64-unknown-linux-musl
+          mv image/adarga-x86_64-unknown-linux-musl image/adarga
+          chmod 0755 image/adarga
           cp .github/workflows/image/Dockerfile image/Dockerfile
           echo "IMAGE_VERSION=${TAG#v}" >> "$GITHUB_ENV"
         env:
