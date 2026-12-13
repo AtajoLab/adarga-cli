@@ -2,12 +2,22 @@
 //! adarga-core: the rule engine behind the `adarga` hardening CLI.
 
 pub mod config;
+pub mod engine;
+pub mod journal;
 pub mod render;
 pub mod rule;
 pub mod system;
 
 pub use config::{
     deep_merge, load_config_table, resolve_params, ConfigError, Profile, ResolvedProfile,
+};
+pub use engine::{
+    apply, audit, selected_rule_ids, ApplyOptions, ApplyOutcome, AuditOutcome, EngineError,
+};
+pub use journal::{
+    latest_run_dir, list_runs, load_manifest, new_run_id, register_run, rollback, run_dir,
+    save_manifest, CheckEvidence, CommandEvidence, FileBackup, JournalError, RollbackOutcome,
+    RuleRecord, RuleStatus, RunRecord, ServiceOp,
 };
 pub use render::{render, render_when, RenderError};
 pub use rule::{

@@ -311,6 +311,11 @@ pub struct MockSystem {
     pub groups: RefCell<HashMap<String, u32>>,
     pub env: HashMap<String, String>,
     pub container: bool,
+    /// Reported by `is_root`; defaults to true like a root shell.
+    pub is_root_flag: bool,
+    /// Prefix-matched command results, tried after exact matches. Used for
+    /// argv that embeds run-dependent values (validator temp paths).
+    pub command_prefixes: Vec<(Vec<String>, CommandOutput)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -346,6 +351,8 @@ impl MockSystem {
             groups: RefCell::new(groups),
             env: HashMap::new(),
             container: false,
+            is_root_flag: true,
+            command_prefixes: Vec::new(),
         }
     }
 
@@ -370,6 +377,15 @@ impl MockSystem {
     pub fn add_command(&mut self, argv: &[&str], output: CommandOutput) -> &mut Self {
         self.commands
             .insert(argv.iter().map(|s| s.to_string()).collect(), output);
+        self
+    }
+
+    /// Program a command result matched by argv prefix (longest first).
+    pub fn add_command_prefix(&mut self, prefix: &[&str], output: CommandOutput) -> &mut Self {
+        self.command_prefixes
+            .push((prefix.iter().map(|s| s.to_string()).collect(), output));
+        self.command_prefixes
+            .sort_by_key(|(prefix, _)| std::cmp::Reverse(prefix.len()));
         self
     }
 
@@ -477,13 +493,21 @@ impl System for MockSystem {
     fn run_command(&self, argv: &[&str]) -> Result<CommandOutput, SystemError> {
         let key: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
         self.command_log.borrow_mut().push(key.clone());
+        if let Some(output) = self.commands.get(&key) {
+            return Ok(output.clone());
+        }
+        for (prefix, output) in &self.command_prefixes {
+            if key.len() >= prefix.len() && key[..prefix.len()] == prefix[..] {
+                return Ok(output.clone());
+            }
+        }
         self.commands.get(&key).cloned().ok_or_else(|| {
             SystemError::CommandNotFound(argv.first().copied().unwrap_or_default().to_string())
         })
     }
 
     fn is_root(&self) -> bool {
-        true
+        self.is_root_flag
     }
 
     fn env_var(&self, name: &str) -> Option<String> {

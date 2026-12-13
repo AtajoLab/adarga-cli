@@ -17,12 +17,20 @@ pub enum RenderError {
 }
 
 /// Render `template` against the parameter `context`.
+///
+/// MiniJinja strips one trailing newline from templates (like Jinja2);
+/// config files need their final newline, so it is restored when the
+/// template itself ended with one.
 pub fn render(template: &str, context: &toml::Table) -> Result<String, RenderError> {
     let mut env = Environment::new();
     env.set_undefined_behavior(UndefinedBehavior::Strict);
     let compiled = env.template_from_str(template)?;
     let value = Value::from_serialize(context);
-    Ok(compiled.render(value)?)
+    let mut rendered = compiled.render(value)?;
+    if template.ends_with('\n') && !rendered.ends_with('\n') {
+        rendered.push('\n');
+    }
+    Ok(rendered)
 }
 
 /// Render a truthiness expression used by `when` guards on actions.

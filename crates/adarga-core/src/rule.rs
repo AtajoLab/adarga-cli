@@ -132,7 +132,9 @@ pub enum CommandExpect {
     OutputLacks { pattern: String },
 }
 
-/// Idempotent remediation action.
+/// Idempotent remediation action. Every variant accepts an optional
+/// `when` guard (a template expression rendering to `true`/`false`);
+/// guarded-out actions are skipped.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Action {
@@ -141,6 +143,8 @@ pub enum Action {
         names: Vec<String>,
         #[serde(default)]
         optional: bool,
+        #[serde(default)]
+        when: Option<String>,
     },
     /// Render `content` (a template over the resolved parameters) and write
     /// it to `path` with the given mode/owner, backing up the original into
@@ -155,6 +159,8 @@ pub enum Action {
         group: String,
         #[serde(default)]
         validate: Option<Validate>,
+        #[serde(default)]
+        when: Option<String>,
     },
     /// Run a command. `failure = "warn"` records the failure but the rule
     /// may still succeed (used for inherently noisy commands such as
@@ -163,28 +169,68 @@ pub enum Action {
         argv: Vec<String>,
         #[serde(default)]
         failure: FailurePolicy,
+        #[serde(default)]
+        when: Option<String>,
     },
     /// `systemctl enable --now <name>`.
-    EnableService { name: String },
+    EnableService {
+        name: String,
+        #[serde(default)]
+        when: Option<String>,
+    },
     /// `systemctl restart <name>`.
-    RestartService { name: String },
+    RestartService {
+        name: String,
+        #[serde(default)]
+        when: Option<String>,
+    },
     /// `systemctl reload <name>`.
-    ReloadService { name: String },
+    ReloadService {
+        name: String,
+        #[serde(default)]
+        when: Option<String>,
+    },
     /// `systemctl disable --now <name>`. With `if_present` the action is a
     /// no-op when the unit does not exist.
     DisableService {
         name: String,
         #[serde(default)]
         if_present: bool,
+        #[serde(default)]
+        when: Option<String>,
     },
     /// Change a file's permission mode.
-    FileMode { path: String, mode: String },
+    FileMode {
+        path: String,
+        mode: String,
+        #[serde(default)]
+        when: Option<String>,
+    },
     /// Change a file's owner and group.
     FileOwner {
         path: String,
         owner: String,
         group: String,
+        #[serde(default)]
+        when: Option<String>,
     },
+}
+
+impl Action {
+    /// The optional `when` guard shared by all action variants.
+    pub fn when(&self) -> Option<&String> {
+        match self {
+            Action::InstallPackages { when, .. }
+            | Action::WriteFile { when, .. }
+            | Action::Command { when, .. }
+            | Action::EnableService { when, .. }
+            | Action::RestartService { when, .. }
+            | Action::ReloadService { when, .. }
+            | Action::DisableService { when, .. }
+            | Action::FileMode { when, .. }
+            | Action::FileOwner { when, .. } => when.as_ref(),
+        }
+    }
 }
 
 /// How a command action failure affects the rule.
