@@ -287,7 +287,8 @@ fn record_line(record: &adarga_core::RuleRecord) -> String {
         refs.push(format!("CIS {}", record.refs.cis));
     }
     if !record.refs.ccn_stic.is_empty() {
-        refs.push(format!("CCN-STIC {}", record.refs.ccn_stic));
+        // Self-descriptive section string; no prefix.
+        refs.push(record.refs.ccn_stic.clone());
     }
     let refs = if refs.is_empty() {
         String::new()
@@ -444,6 +445,12 @@ fn resolve_run_dir(state_root: &str, requested: Option<&str>) -> Result<String> 
 }
 
 fn main() {
+    // Reset SIGPIPE to its default disposition so pipes like
+    // `adarga report | head` terminate quietly instead of panicking on a
+    // broken pipe.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let cli = Cli::parse();
     let code = match run(&cli) {
         Ok(code) => code,

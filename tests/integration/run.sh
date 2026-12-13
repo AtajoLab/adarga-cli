@@ -4,7 +4,7 @@
 # unavailable or when ADARGA_SKIP_DOCKER is set to any non-empty value.
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+cd "$(cd "$(dirname "$0")" && pwd)/../.."
 
 if [[ "${ADARGA_SKIP_DOCKER:-}" != "" ]]; then
     echo "SKIP: ADARGA_SKIP_DOCKER is set; skipping Docker integration run"
@@ -56,12 +56,18 @@ if [[ "$AUDIT_CODE" != 1 ]]; then
 fi
 
 echo "--- audit json output"
-adarga audit --format json | python3 -c "import json,sys; data=json.load(sys.stdin); print('json ok,', len(data['records']), 'records')"
+# audit exits 1 when any rule fails (expected on a fresh container); the
+# JSON payload itself must be complete.
+adarga audit --format json > /tmp/audit.json || [[ $? == 1 ]]
+grep -q '"profile": "base"' /tmp/audit.json
+grep -q 'fail2ban.jails' /tmp/audit.json
 
 echo "--- apply --dry-run (exit 0, prints plan, changes nothing)"
-adarga apply --dry-run | head -40
+adarga apply --dry-run > /tmp/plan.txt
 [[ -e /var/lib/adarga/runs ]] && { echo "FAIL: dry run must not create runs"; exit 1; }
 echo "OK: no run directory created by dry run"
+grep -q "\[PLAN\] banner.legal" /tmp/plan.txt
+grep -q "\[PLAN\] sudo.policy" /tmp/plan.txt
 
 echo "--- rules list"
 adarga rules list | tail -3

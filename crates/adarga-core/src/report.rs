@@ -109,7 +109,9 @@ fn format_refs(rule: &RuleRecord) -> String {
         parts.push(format!("CIS {}", rule.refs.cis));
     }
     if !rule.refs.ccn_stic.is_empty() {
-        parts.push(format!("CCN-STIC {}", rule.refs.ccn_stic));
+        // The CCN-STIC reference is a self-descriptive section string
+        // ("CCN-STIC 610-25 Anexo C.x ..."), so it carries no prefix.
+        parts.push(rule.refs.ccn_stic.clone());
     }
     if parts.is_empty() {
         "(no standard reference)".to_string()
