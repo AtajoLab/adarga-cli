@@ -1,0 +1,33 @@
+schema = 1
+id = "limits.core_dumps"
+title = "Disable core dumps for users"
+description = "Writes /etc/security/limits.d/99-adarga-hardening.conf with `* hard core 0` so user processes cannot dump core (which could leak credentials to disk). Addresses CIS Ubuntu 24.04 control 1.5.3 (disable_users_coredumps)."
+severity = "low"
+requires_root = true
+safe_in_container = true
+rollback_supported = true
+rollback = "Restores the previous /etc/security/limits.d/99-adarga-hardening.conf (or removes it) from the run journal."
+platform = "Ubuntu 22.04 / 24.04 / 26.04"
+
+[refs]
+ens = "op.exp.2"
+cis = "disable_users_coredumps"
+ccn_stic = "CCN-STIC 610-25 Anexo C.2.1 (script CCN-STIC-610_Opciones_de_seguridad.sh)"
+
+[[audit.checks]]
+type = "file_contains"
+path = "/etc/security/limits.d/99-adarga-hardening.conf"
+all = ["* hard core 0"]
+
+[[audit.checks]]
+type = "file_mode"
+path = "/etc/security/limits.d/99-adarga-hardening.conf"
+mode = "0644"
+
+[[apply.actions]]
+type = "write_file"
+path = "/etc/security/limits.d/99-adarga-hardening.conf"
+mode = "0644"
+content = """# Managed by adarga (rule limits.core_dumps)
+* hard core 0
+"""

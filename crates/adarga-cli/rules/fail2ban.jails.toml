@@ -1,0 +1,69 @@
+schema = 1
+id = "fail2ban.jails"
+title = "Brute-force protection (fail2ban)"
+description = "Installs fail2ban and writes /etc/fail2ban/jail.d/00-adarga.local with a default jail (systemd backend, configurable banaction: ufw or nftables, bantime, findtime, maxretry) and an enabled sshd jail. Ban behaviour is configurable with [fail2ban] keys in /etc/adarga/config.toml."
+severity = "medium"
+requires_root = true
+safe_in_container = false
+rollback_supported = true
+rollback = "Restores the previous /etc/fail2ban/jail.d/00-adarga.local (or removes it) from the run journal. The fail2ban package is not removed."
+platform = "Ubuntu 22.04 / 24.04 / 26.04"
+
+[refs]
+ens = "op.mon.1"
+cis = ""
+ccn_stic = ""
+
+[packages]
+required = ["fail2ban"]
+
+[params]
+
+[params.fail2ban]
+banaction = "ufw"
+backend = "systemd"
+bantime = "10m"
+findtime = "10m"
+maxretry = 5
+
+[[audit.checks]]
+type = "package_installed"
+name = "fail2ban"
+
+[[audit.checks]]
+type = "service_active"
+name = "fail2ban"
+
+[[audit.checks]]
+type = "file_contains"
+path = "/etc/fail2ban/jail.d/00-adarga.local"
+all = [
+    "backend = {{ fail2ban.backend }}",
+    "banaction = {{ fail2ban.banaction }}",
+    "[sshd]",
+    "enabled = true",
+]
+
+[[apply.actions]]
+type = "install_packages"
+names = ["fail2ban"]
+
+[[apply.actions]]
+type = "write_file"
+path = "/etc/fail2ban/jail.d/00-adarga.local"
+mode = "0644"
+content = """# Managed by adarga (rule fail2ban.jails)
+[DEFAULT]
+backend = {{ fail2ban.backend }}
+banaction = {{ fail2ban.banaction }}
+bantime = {{ fail2ban.bantime }}
+findtime = {{ fail2ban.findtime }}
+maxretry = {{ fail2ban.maxretry }}
+
+[sshd]
+enabled = true
+"""
+
+[[apply.actions]]
+type = "enable_service"
+name = "fail2ban"

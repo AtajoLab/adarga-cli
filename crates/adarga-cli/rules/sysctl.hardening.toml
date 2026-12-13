@@ -1,0 +1,98 @@
+schema = 1
+id = "sysctl.hardening"
+title = "Kernel runtime hardening (sysctl)"
+description = "Writes /etc/sysctl.d/99-adarga-hardening.conf with ICMP redirect and source-route protections, martian logging, SYN cookies, reverse path filtering (loose mode 2), ASLR (randomize_va_space 2), kernel pointer/dmesg restrictions, yama.ptrace_scope 2 and filesystem link protections. Setting ip_forward to 0 is controlled by [sysctl] ip_forward_off (default true); set it to false (or use the container-host profile, which does) when the server routes or runs container networking. The settings are loaded with `sysctl --system`. Addresses CIS Ubuntu 24.04 controls 3.3.1-3.3.10 and 1.5.1-1.5.2."
+severity = "medium"
+requires_root = true
+safe_in_container = false
+rollback_supported = true
+rollback = "Restores the previous /etc/sysctl.d/99-adarga-hardening.conf (or removes it) from the run journal. Runtime sysctl values stay as applied until reboot."
+platform = "Ubuntu 22.04 / 24.04 / 26.04"
+
+[refs]
+ens = "op.exp.2"
+cis = "sysctl_net_ipv4_ip_forward"
+ccn_stic = "CCN-STIC 610-25 Anexo C.2.1 (script CCN-STIC-610_Parametros_del_kernel.sh)"
+
+[params]
+
+[params.sysctl]
+ip_forward_off = true
+
+[[audit.checks]]
+type = "file_contains"
+path = "/etc/sysctl.d/99-adarga-hardening.conf"
+all = ["""# Managed by adarga (rule sysctl.hardening)
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv6.conf.all.accept_redirects = 0
+net.ipv6.conf.default.accept_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv4.conf.default.accept_source_route = 0
+net.ipv6.conf.all.accept_source_route = 0
+net.ipv6.conf.default.accept_source_route = 0
+net.ipv4.conf.all.log_martians = 1
+net.ipv4.conf.default.log_martians = 1
+net.ipv4.icmp_echo_ignore_broadcasts = 1
+net.ipv4.icmp_ignore_bogus_error_responses = 1
+net.ipv4.conf.all.rp_filter = 2
+net.ipv4.conf.default.rp_filter = 2
+net.ipv4.tcp_syncookies = 1
+kernel.randomize_va_space = 2
+kernel.kptr_restrict = 2
+kernel.dmesg_restrict = 1
+kernel.yama.ptrace_scope = 2
+fs.protected_hardlinks = 1
+fs.protected_symlinks = 1
+{% if sysctl.ip_forward_off %}net.ipv4.ip_forward = 0
+net.ipv6.conf.all.forwarding = 0
+{% endif %}"""]
+
+[[audit.checks]]
+type = "file_mode"
+path = "/etc/sysctl.d/99-adarga-hardening.conf"
+mode = "0644"
+
+[[audit.checks]]
+type = "command"
+argv = ["sysctl", "-n", "net.ipv4.tcp_syncookies"]
+expect = { type = "output_contains", patterns = ["1"] }
+
+[[apply.actions]]
+type = "write_file"
+path = "/etc/sysctl.d/99-adarga-hardening.conf"
+mode = "0644"
+content = """# Managed by adarga (rule sysctl.hardening)
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv6.conf.all.accept_redirects = 0
+net.ipv6.conf.default.accept_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv4.conf.default.accept_source_route = 0
+net.ipv6.conf.all.accept_source_route = 0
+net.ipv6.conf.default.accept_source_route = 0
+net.ipv4.conf.all.log_martians = 1
+net.ipv4.conf.default.log_martians = 1
+net.ipv4.icmp_echo_ignore_broadcasts = 1
+net.ipv4.icmp_ignore_bogus_error_responses = 1
+net.ipv4.conf.all.rp_filter = 2
+net.ipv4.conf.default.rp_filter = 2
+net.ipv4.tcp_syncookies = 1
+kernel.randomize_va_space = 2
+kernel.kptr_restrict = 2
+kernel.dmesg_restrict = 1
+kernel.yama.ptrace_scope = 2
+fs.protected_hardlinks = 1
+fs.protected_symlinks = 1
+{% if sysctl.ip_forward_off %}net.ipv4.ip_forward = 0
+net.ipv6.conf.all.forwarding = 0
+{% endif %}"""
+
+[[apply.actions]]
+type = "command"
+argv = ["sysctl", "--system"]
+failure = "warn"

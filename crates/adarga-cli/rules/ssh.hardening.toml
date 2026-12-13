@@ -1,0 +1,86 @@
+schema = 1
+id = "ssh.hardening"
+title = "OpenSSH server hardening drop-in"
+description = "Writes /etc/ssh/sshd_config.d/00-hardening.conf with root login, password and keyboard-interactive authentication disabled, public-key only authentication, session limits (MaxAuthTries 3, MaxSessions 3, LoginGraceTime 30, ClientAliveInterval 300, ClientAliveCountMax 2), forwarding and X11 disabled, PermitUserEnvironment no and the legal banner enabled. Optionally restricts users with AllowUsers from [ssh] allow_users in the config. The candidate file is validated with `sshd -t` after installation and restored from the journal backup on failure; the service is reloaded (not restarted) so current sessions survive. Addresses CIS Ubuntu 24.04 controls 5.1.4, 5.1.5, 5.1.7, 5.1.13, 5.1.16, 5.1.17, 5.1.19, 5.1.20, 5.1.21 and 5.1.8."
+severity = "high"
+requires_root = true
+safe_in_container = false
+rollback_supported = true
+rollback = "Restores the previous drop-in (or removes it) from the run journal and reloads sshd."
+platform = "Ubuntu 22.04 / 24.04 / 26.04"
+
+[refs]
+ens = "op.acc.6"
+cis = "sshd_disable_root_login"
+ccn_stic = "CCN-STIC 610-25 Anexo C.3.1 Mecanismo de autenticación - acceso remoto (script CCN-STIC-610_Directivas_SSH.sh)"
+
+[packages]
+required = ["openssh-server"]
+
+[params]
+
+[params.ssh]
+allow_users = []
+
+[[audit.checks]]
+type = "file_contains"
+path = "/etc/ssh/sshd_config.d/00-hardening.conf"
+all = [
+    "PermitRootLogin no",
+    "PasswordAuthentication no",
+    "KbdInteractiveAuthentication no",
+    "PubkeyAuthentication yes",
+    "PermitEmptyPasswords no",
+    "MaxAuthTries 3",
+    "MaxSessions 3",
+    "LoginGraceTime 30",
+    "ClientAliveInterval 300",
+    "ClientAliveCountMax 2",
+    "X11Forwarding no",
+    "AllowTcpForwarding no",
+    "AllowAgentForwarding no",
+    "PermitUserEnvironment no",
+    "Banner /etc/issue.net",
+]
+
+[[audit.checks]]
+type = "file_mode"
+path = "/etc/ssh/sshd_config.d/00-hardening.conf"
+mode = "0600"
+
+[[audit.checks]]
+type = "command"
+argv = ["sshd", "-t"]
+expect = { type = "exit_zero" }
+
+[[audit.checks]]
+type = "service_active"
+name = "ssh"
+
+[[apply.actions]]
+type = "write_file"
+path = "/etc/ssh/sshd_config.d/00-hardening.conf"
+mode = "0600"
+validate = { command = ["sshd", "-t"], mode = "after" }
+content = """# Managed by adarga (rule ssh.hardening). Changes are journalled.
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+PermitEmptyPasswords no
+MaxAuthTries 3
+MaxSessions 3
+LoginGraceTime 30
+ClientAliveInterval 300
+ClientAliveCountMax 2
+X11Forwarding no
+AllowTcpForwarding no
+AllowAgentForwarding no
+PermitUserEnvironment no
+Banner /etc/issue.net
+{% if ssh.allow_users %}AllowUsers {{ ssh.allow_users | join(' ') }}
+{% endif %}"""
+
+[[apply.actions]]
+type = "reload_service"
+name = "ssh"

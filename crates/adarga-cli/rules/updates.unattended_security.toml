@@ -1,0 +1,46 @@
+schema = 1
+id = "updates.unattended_security"
+title = "Automatic security updates (unattended-upgrades)"
+description = "Installs unattended-upgrades and writes /etc/apt/apt.conf.d/20auto-upgrades with Update-Package-Lists 1, Unattended-Upgrade 1, AutocleanInterval 7 and Automatic-Reboot false. The stock Ubuntu security-pocket origin configuration is left in place."
+severity = "high"
+requires_root = true
+safe_in_container = true
+rollback_supported = true
+rollback = "Restores or removes /etc/apt/apt.conf.d/20auto-upgrades from the run journal. The unattended-upgrades package itself is not removed."
+platform = "Ubuntu 22.04 / 24.04 / 26.04"
+
+[refs]
+ens = "op.exp.4"
+cis = ""
+ccn_stic = "CCN-STIC 610-25 Anexo C.3.2 Mantenimiento y actualizaciones de seguridad (script CCN-STIC-610_Actualizaciones_auto.sh)"
+
+[packages]
+required = ["unattended-upgrades"]
+
+[[audit.checks]]
+type = "package_installed"
+name = "unattended-upgrades"
+
+[[audit.checks]]
+type = "file_contains"
+path = "/etc/apt/apt.conf.d/20auto-upgrades"
+all = [
+    'Update-Package-Lists "1"',
+    'Unattended-Upgrade "1"',
+    'AutocleanInterval "7"',
+    'Automatic-Reboot "false"',
+]
+
+[[apply.actions]]
+type = "install_packages"
+names = ["unattended-upgrades"]
+
+[[apply.actions]]
+type = "write_file"
+path = "/etc/apt/apt.conf.d/20auto-upgrades"
+mode = "0644"
+content = """APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+APT::Periodic::AutocleanInterval "7";
+APT::Periodic::Automatic-Reboot "false";
+"""

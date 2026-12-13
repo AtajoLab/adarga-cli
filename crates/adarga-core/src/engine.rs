@@ -198,7 +198,11 @@ fn eval_check(
                     format!("exit code {}", output.exit_code),
                 ),
                 CommandExpect::OutputContains { patterns } => {
-                    let missing: Vec<&str> = patterns
+                    let mut rendered = Vec::with_capacity(patterns.len());
+                    for pattern in patterns {
+                        rendered.push(render(pattern, params)?);
+                    }
+                    let missing: Vec<&str> = rendered
                         .iter()
                         .filter(|p| !output.stdout.contains(p.as_str()))
                         .map(|p| p.as_str())
@@ -214,6 +218,10 @@ fn eval_check(
                 }
                 CommandExpect::OutputLacks { pattern } => (
                     output.exit_code == 0 && !output.stdout.contains(pattern.as_str()),
+                    format!("exit code {}", output.exit_code),
+                ),
+                CommandExpect::ExitNonZero => (
+                    output.exit_code != 0,
                     format!("exit code {}", output.exit_code),
                 ),
             };
@@ -238,21 +246,35 @@ fn eval_check(
         }
         Check::FileContains { path, all, any } => {
             let path = render(path, params)?;
+            let mut rendered_all = Vec::with_capacity(all.len());
+            for pattern in all {
+                rendered_all.push(render(pattern, params)?);
+            }
+            let mut rendered_any = Vec::with_capacity(any.len());
+            for pattern in any {
+                rendered_any.push(render(pattern, params)?);
+            }
             let summary = format!("file contains: {path}");
             match system.read_file(&path) {
                 Ok(content) => {
-                    let missing: Vec<&str> = all
+                    let missing: Vec<&str> = rendered_all
                         .iter()
                         .filter(|needle| !content.contains(needle.as_str()))
                         .map(|s| s.as_str())
                         .collect();
-                    let any_ok = any.is_empty()
-                        || any.iter().any(|needle| content.contains(needle.as_str()));
+                    let any_ok = rendered_any.is_empty()
+                        || rendered_any
+                            .iter()
+                            .any(|needle| content.contains(needle.as_str()));
                     let passed = missing.is_empty() && any_ok;
                     let mut detail = if missing.is_empty() {
                         "all patterns present".to_string()
                     } else {
-                        format!("missing: {}", missing.join(" | "))
+                        let shown: Vec<String> = missing
+                            .iter()
+                            .map(|p| excerpt(p, 120).unwrap_or_default().replace('\n', "\\n"))
+                            .collect();
+                        format!("missing: {}", shown.join(" | "))
                     };
                     if !any_ok {
                         detail.push_str("; none of the alternative patterns present");
@@ -530,7 +552,17 @@ pub fn audit(
             continue;
         }
         let params = resolve_params(&rule.params, profile.rule_params.get(&rule.id), config);
-        record.checks = run_checks(system, &params, &rule.audit.checks, &mut record)?;
+        // Per-rule containment like apply(): a broken rule must not abort
+        // the whole audit.
+        match run_checks(system, &params, &rule.audit.checks, &mut record) {
+            Ok(checks) => record.checks = checks,
+            Err(e) => {
+                record.status = RuleStatus::Error;
+                record.message = e.to_string();
+                records.push(record);
+                continue;
+            }
+        }
         if record.passed_audit() {
             record.status = RuleStatus::Pass;
             record.message = "compliant".to_string();

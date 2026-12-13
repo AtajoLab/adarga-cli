@@ -1,0 +1,39 @@
+schema = 1
+id = "clamav.daemon"
+title = "Antimalware (ClamAV daemon with fresh signatures)"
+description = "Installs ClamAV and its daemon, updates the signature database with freshclam and enables the daemon. freshclam reporting an already-current database is expected and does not fail the rule (the command is advisory)."
+severity = "medium"
+requires_root = true
+safe_in_container = false
+rollback_supported = false
+rollback = "File changes are journalled, but installed packages and the enabled service are not reverted by adarga."
+platform = "Ubuntu 22.04 / 24.04 / 26.04"
+
+[refs]
+ens = "op.exp.6"
+cis = ""
+ccn_stic = "CCN-STIC 610-25 Anexo C.3.3 Protección frente a código dañino (script CCN-STIC-610_Antivirus.sh)"
+
+[packages]
+required = ["clamav", "clamav-daemon"]
+
+[[audit.checks]]
+type = "package_installed"
+name = "clamav-daemon"
+
+[[audit.checks]]
+type = "service_active"
+name = "clamav-daemon"
+
+[[apply.actions]]
+type = "install_packages"
+names = ["clamav", "clamav-daemon"]
+
+[[apply.actions]]
+type = "command"
+argv = ["freshclam"]
+failure = "warn"
+
+[[apply.actions]]
+type = "enable_service"
+name = "clamav-daemon"

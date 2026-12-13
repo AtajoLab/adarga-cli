@@ -1,0 +1,18 @@
+schema = 1
+id = "swap.audit"
+title = "Swap audit (existence and encryption)"
+description = "Reports every swap entry from /proc/swaps and whether it looks encrypted (device-mapper/crypt names). Informational only: this version never creates, removes or re-encrypts swap, so LUKS-encrypted swap setup stays manual. No remediation is defined for this rule."
+severity = "low"
+requires_root = false
+safe_in_container = true
+rollback_supported = true
+rollback = "This rule only reports; nothing to roll back."
+platform = "Ubuntu 22.04 / 24.04 / 26.04"
+
+[refs]
+ens = "mp.si.3"
+cis = ""
+ccn_stic = ""
+
+[[audit.checks]]
+type = "swap_report"

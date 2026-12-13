@@ -1,0 +1,45 @@
+schema = 1
+id = "services.disable_unused"
+title = "Disable unused services (avahi-daemon, cups, rpcbind)"
+description = "Disables avahi-daemon (zeroconf), cups (printing) and rpcbind (NFS/RPC) when their units are present. Units that do not exist are skipped. Reduces the attack surface without removing packages. Addresses CIS Ubuntu 24.04 controls 2.1.2, 2.1.11 and 2.1.12."
+severity = "low"
+requires_root = true
+safe_in_container = false
+rollback_supported = true
+rollback = "Re-enables services that were enabled before the run, using the state recorded in the run journal."
+platform = "Ubuntu 22.04 / 24.04 / 26.04"
+
+[refs]
+ens = "op.exp.2"
+cis = "service_cups_disabled"
+ccn_stic = "CCN-STIC 610-25 Anexo C.2.4 Configuración de seguridad (script CCN-STIC-610_Servicios_del_sistema.sh)"
+
+[[audit.checks]]
+type = "command"
+argv = ["systemctl", "is-active", "--quiet", "avahi-daemon"]
+expect = { type = "exit_non_zero" }
+
+[[audit.checks]]
+type = "command"
+argv = ["systemctl", "is-active", "--quiet", "cups"]
+expect = { type = "exit_non_zero" }
+
+[[audit.checks]]
+type = "command"
+argv = ["systemctl", "is-active", "--quiet", "rpcbind"]
+expect = { type = "exit_non_zero" }
+
+[[apply.actions]]
+type = "disable_service"
+name = "avahi-daemon"
+if_present = true
+
+[[apply.actions]]
+type = "disable_service"
+name = "cups"
+if_present = true
+
+[[apply.actions]]
+type = "disable_service"
+name = "rpcbind"
+if_present = true

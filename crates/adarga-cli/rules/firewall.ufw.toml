@@ -1,0 +1,71 @@
+schema = 1
+id = "firewall.ufw"
+title = "Perimeter firewall (UFW)"
+description = "Installs UFW, sets default deny incoming / allow outgoing, opens the configured TCP ports (config keys [firewall] allowed_ports) and optionally allows traffic on a trusted interface (config key [firewall] trusted_interface). Addresses CIS Ubuntu 24.04 controls 4.2.1 (package_ufw_installed), 4.2.3 (check_ufw_active, service_ufw_enabled) and 4.2.7 (set_ufw_default_rule)."
+severity = "high"
+requires_root = true
+safe_in_container = false
+rollback_supported = false
+rollback = "Firewall state changes cannot be reverted by adarga; restore manually with `ufw default allow incoming` and `ufw delete allow <port>/tcp`."
+platform = "Ubuntu 22.04 / 24.04 / 26.04"
+
+[refs]
+ens = "mp.com.1"
+cis = "package_ufw_installed"
+ccn_stic = "CCN-STIC 610-25 Anexo C.2.1 Implementación de medidas de seguridad (script CCN-STIC-610_Firewall.sh)"
+
+[params]
+
+[params.firewall]
+allowed_ports = [22, 80, 443]
+trusted_interface = ""
+
+[[audit.checks]]
+type = "package_installed"
+name = "ufw"
+
+[[audit.checks]]
+type = "command"
+argv = ["ufw", "status", "verbose"]
+expect = { type = "output_contains", patterns = [
+    "Default: deny (incoming)",
+    "Default: allow (outgoing)",
+] }
+
+[[audit.checks]]
+type = "command"
+argv = ["sh", "-c", "for p in {{ firewall.allowed_ports | join(' ') }}; do ufw status | grep -q $p/tcp || exit 1; done"]
+expect = { type = "exit_zero" }
+
+[[audit.checks]]
+type = "service_enabled"
+name = "ufw"
+
+[[apply.actions]]
+type = "install_packages"
+names = ["ufw"]
+
+[[apply.actions]]
+type = "command"
+argv = ["ufw", "default", "deny", "incoming"]
+
+[[apply.actions]]
+type = "command"
+argv = ["ufw", "default", "allow", "outgoing"]
+
+[[apply.actions]]
+type = "command"
+argv = ["sh", "-c", "for p in {{ firewall.allowed_ports | join(' ') }}; do ufw allow $p/tcp; done"]
+
+[[apply.actions]]
+type = "command"
+argv = ["ufw", "allow", "in", "on", "{{ firewall.trusted_interface }}"]
+when = "{{ firewall.trusted_interface != '' }}"
+
+[[apply.actions]]
+type = "command"
+argv = ["ufw", "--force", "enable"]
+
+[[apply.actions]]
+type = "enable_service"
+name = "ufw"

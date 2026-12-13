@@ -130,6 +130,9 @@ pub enum CommandExpect {
     OutputContains { patterns: Vec<String> },
     /// Exit status 0 and stdout does not contain `pattern`.
     OutputLacks { pattern: String },
+    /// Exit status is not 0. Used for "must be inactive/absent" probes
+    /// such as `systemctl is-active --quiet <service>`.
+    ExitNonZero,
 }
 
 /// Idempotent remediation action. Every variant accepts an optional
