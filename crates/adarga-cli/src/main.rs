@@ -396,8 +396,8 @@ fn audit_bar() -> indicatif::ProgressBar {
 fn print_audit_outcome(
     outcome: &adarga_core::AuditOutcome,
     format: &str,
-    only: &[String],
-    title: &str,
+    _only: &[String],
+    _title: &str,
 ) -> Result<()> {
     match format {
         "json" => {
@@ -407,35 +407,7 @@ fn print_audit_outcome(
         }
         "text" => {
             let ctx = ui::RenderContext::detect();
-            if !title.is_empty() {
-                let rule_word = if outcome.records.len() == 1 {
-                    "rule"
-                } else {
-                    "rules"
-                };
-                println!(
-                    "{}",
-                    ctx.palette
-                        .heading(format!("{title} — {} {rule_word}", outcome.records.len()))
-                );
-                println!();
-            }
-            println!("{}", ui::records::record_table(&outcome.records, &ctx));
-            println!();
-            let counts = adarga_core::count_statuses(&outcome.records);
-            println!("{}", ui::records::status_summary_line(&counts, &ctx));
-            // Detail lines for the records that need explanation keep the
-            // table itself scannable.
-            let details = detail_lines(&outcome.records, &ctx);
-            if !details.is_empty() {
-                println!();
-                println!("{}", details);
-            }
-            let hint = ui::records::fix_hint(&outcome.records, &outcome.profile, only, &ctx);
-            if !hint.is_empty() {
-                println!();
-                println!("{hint}");
-            }
+            print!("{}", ui::records::audit_text(&outcome.records, &ctx));
         }
         other => return Err(anyhow!("unknown format `{other}` (expected text or json)")),
     }
@@ -1032,6 +1004,38 @@ ip_forward_off = true
 "#,
         )
         .unwrap()
+    }
+
+    /// Planned-change presentation must never leak a literal template or
+    /// a partial command: every rule is described in human language with
+    /// real values or an explicit pending condition.
+    #[test]
+    fn planned_changes_never_leak_templates() {
+        let rules = load_embedded_rules().expect("embedded rules parse");
+        let config = sample_config();
+        for rule in &rules {
+            let params = adarga_core::resolve_params(&rule.params, None, &config);
+            let row = crate::tui::model::RuleRow::from_rule(rule, None, String::new(), &params);
+            for change in &row.planned_changes {
+                assert!(!change.contains("{{"), "rule {}: {change}", rule.id);
+                assert!(!change.contains("}}"), "rule {}: {change}", rule.id);
+            }
+            if rule.id == "firewall.ufw" {
+                let joined = row.planned_changes.join("\n");
+                assert!(
+                    !joined.contains("allow in on"),
+                    "no partial command for a missing value: {joined}"
+                );
+                assert!(
+                    joined.contains("port 22") && joined.contains("port 443"),
+                    "real ports must be shown: {joined}"
+                );
+                assert!(
+                    joined.contains("skipped until firewall.trusted_interface is set"),
+                    "missing condition value must be stated: {joined}"
+                );
+            }
+        }
     }
 
     /// Every embedded rule must parse, have a unique id, and its file

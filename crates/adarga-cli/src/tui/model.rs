@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 
-use adarga_core::{Rule, RuleRecord, RuleStatus, RunRecord, StatusCounts};
+use adarga_core::{Action, Rule, RuleRecord, RuleStatus, RunRecord, StatusCounts};
 
 /// One row of the Rules screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,10 +24,28 @@ pub struct RuleRow {
     pub status: Option<RuleStatus>,
     /// Diagnostic message of the last audit.
     pub message: String,
+    /// Human-readable summary of what `apply` would change, one line per
+    /// action (paths and commands rendered against the resolved params).
+    pub planned_changes: Vec<String>,
+    /// Free-text note on what rollback restores, when the rule ships one.
+    pub rollback_note: Option<String>,
+    /// Whether applying this rule requires root.
+    pub requires_root: bool,
+    /// Whether the rule is safe to run inside a container.
+    pub safe_in_container: bool,
+    /// Whether the remediation can be undone by `adarga rollback`.
+    pub rollback_supported: bool,
+    /// Free-text platform note (e.g. supported Ubuntu releases).
+    pub platform: Option<String>,
 }
 
 impl RuleRow {
-    pub fn from_rule(rule: &Rule, status: Option<RuleStatus>, message: String) -> Self {
+    pub fn from_rule(
+        rule: &Rule,
+        status: Option<RuleStatus>,
+        message: String,
+        params: &toml::Table,
+    ) -> Self {
         Self {
             id: rule.id.clone(),
             title: rule.title.clone(),
@@ -40,6 +58,12 @@ impl RuleRow {
             has_remediation: rule.apply.is_some(),
             status,
             message,
+            planned_changes: summarize_actions(rule, params),
+            rollback_note: rule.rollback.clone(),
+            requires_root: rule.requires_root,
+            safe_in_container: rule.safe_in_container,
+            rollback_supported: rule.rollback_supported,
+            platform: rule.platform.clone(),
         }
     }
 
@@ -53,6 +77,346 @@ impl RuleRow {
             parts.push(format!("CIS {}", self.cis));
         }
         parts.join(" · ")
+    }
+}
+
+/// Dotted lookup in the resolved parameter table (mirrors the engine's
+/// parameter addressing without changing it).
+fn lookup_param<'a>(params: &'a toml::Table, dotted: &str) -> Option<&'a toml::Value> {
+    let mut current = params;
+    let mut segments = dotted.split('.').peekable();
+    while let Some(segment) = segments.next() {
+        let value = current.get(segment)?;
+        if segments.peek().is_none() {
+            return Some(value);
+        }
+        current = value.as_table()?;
+    }
+    None
+}
+
+/// Whether the parameter is missing or empty, so its value cannot be used.
+fn param_is_unset(params: &toml::Table, dotted: &str) -> bool {
+    match lookup_param(params, dotted) {
+        None => true,
+        Some(toml::Value::String(value)) => value.trim().is_empty(),
+        Some(toml::Value::Array(values)) => values.is_empty(),
+        _ => false,
+    }
+}
+
+/// Extract parameter names referenced by a template (inside `{{ ... }}`).
+/// Used only to describe missing data; rendering stays with the engine.
+fn referenced_params(template: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            break;
+        };
+        let expr = &after[..end];
+        for token in expr.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.')) {
+            let token = token.trim_matches('.');
+            if token.is_empty() || token.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            if matches!(
+                token,
+                "true" | "false" | "and" | "or" | "not" | "if" | "else"
+            ) {
+                continue;
+            }
+            if !names.iter().any(|name| name == token) {
+                names.push(token.to_string());
+            }
+        }
+        rest = &after[end + 2..];
+    }
+    names
+}
+
+fn contains_template(value: &str) -> bool {
+    value.contains("{{")
+}
+
+/// Evaluate an action `when` guard with the resolved parameters, exactly as
+/// the engine does. Presentation never assumes a conditional step runs.
+enum ConditionState {
+    Active,
+    Skipped { expr: String },
+    Unresolved { expr: String },
+}
+
+fn condition_state(action: &Action, params: &toml::Table) -> ConditionState {
+    match action.when() {
+        None => ConditionState::Active,
+        Some(expr) => match adarga_core::render_when(expr, params) {
+            Ok(true) => ConditionState::Active,
+            Ok(false) => ConditionState::Skipped { expr: expr.clone() },
+            Err(_) => ConditionState::Unresolved { expr: expr.clone() },
+        },
+    }
+}
+
+/// Human description of a conditional step whose guard is not met (or
+/// cannot be evaluated yet): names the pending parameter in plain words and
+/// never prints a partial command.
+fn describe_condition(intent: &str, expr: &str, params: &toml::Table) -> String {
+    let vars = referenced_params(expr);
+    let pending: Vec<&String> = vars
+        .iter()
+        .filter(|name| param_is_unset(params, name))
+        .collect();
+    if let Some(var) = pending.first() {
+        format!("{intent}: skipped until {var} is set (currently not set)")
+    } else if !vars.is_empty() {
+        let list = vars.join(", ");
+        format!("{intent}: skipped because its condition is not met ({list})")
+    } else {
+        format!("{intent}: skipped because its condition is not met")
+    }
+}
+
+fn missing_var(strings: &[&str], params: &toml::Table) -> Option<String> {
+    for value in strings {
+        for var in referenced_params(value) {
+            if var == "item" {
+                continue;
+            }
+            if lookup_param(params, &var).is_none() || param_is_unset(params, &var) {
+                return Some(var);
+            }
+        }
+    }
+    None
+}
+
+/// Human description of a fully resolved command. Unknown commands keep
+/// their exact argv; known UFW steps read as actions in plain language.
+fn describe_resolved_command(argv: &[String]) -> String {
+    match argv {
+        [a, b, c, d] if a == "ufw" && b == "default" && c == "deny" && d == "incoming" => {
+            "deny incoming traffic by default (ufw default deny incoming)".to_string()
+        }
+        [a, b, c, d] if a == "ufw" && b == "default" && c == "allow" && d == "outgoing" => {
+            "allow outgoing traffic by default (ufw default allow outgoing)".to_string()
+        }
+        [a, b, c] if a == "ufw" && b == "--force" && c == "enable" => {
+            "enable the firewall now and at boot (ufw --force enable)".to_string()
+        }
+        [a, b, target] if a == "ufw" && b == "allow" => describe_ufw_allow(target),
+        [a, b, c, d, iface] if a == "ufw" && b == "allow" && c == "in" && d == "on" => {
+            format!("allow inbound traffic on trusted interface {iface} (ufw allow in on {iface})")
+        }
+        _ => format!("run {}", argv.join(" ")),
+    }
+}
+
+fn describe_ufw_allow(target: &str) -> String {
+    match target.split_once('/') {
+        Some((port, proto)) if proto == "tcp" || proto == "udp" => format!(
+            "allow inbound {} traffic on port {} (ufw allow {})",
+            proto.to_uppercase(),
+            port,
+            target
+        ),
+        _ => format!("allow inbound traffic to {target} (ufw allow {target})"),
+    }
+}
+
+/// Intent of a raw command template, used when a value is missing so the
+/// screen can say what the step is for without showing a partial command.
+fn describe_command_intent(argv: &[String]) -> String {
+    match argv {
+        [a, b, c, d] if a == "ufw" && b == "default" && c == "deny" && d == "incoming" => {
+            "deny incoming traffic by default".to_string()
+        }
+        [a, b, c, d] if a == "ufw" && b == "default" && c == "allow" && d == "outgoing" => {
+            "allow outgoing traffic by default".to_string()
+        }
+        [a, b, c] if a == "ufw" && b == "--force" && c == "enable" => {
+            "enable the firewall now and at boot".to_string()
+        }
+        [a, b, c, d, _] if a == "ufw" && b == "allow" && c == "in" && d == "on" => {
+            "allow inbound traffic on the configured trusted interface".to_string()
+        }
+        [a, b, _] if a == "ufw" && b == "allow" => {
+            "allow inbound traffic on a configured port".to_string()
+        }
+        _ => {
+            let program = argv.first().map(String::as_str).unwrap_or("the command");
+            format!("run the configured {program} command")
+        }
+    }
+}
+
+fn describe_command_each_intent(argv_template: &[String], list: &str) -> String {
+    let is_ufw_port = argv_template.first().map(String::as_str) == Some("ufw")
+        && argv_template.get(1).map(String::as_str) == Some("allow")
+        && argv_template
+            .last()
+            .is_some_and(|part| part.contains("/tcp"));
+    if is_ufw_port {
+        format!("allow inbound TCP traffic on the ports configured in {list}")
+    } else {
+        format!("run one configured command per item in {list}")
+    }
+}
+
+/// One or more human-readable lines per apply action, describing what
+/// `adarga apply` would change. Values are shown only when the resolved
+/// parameters provide them; conditions and missing data are stated in
+/// plain language instead of printing literal templates or partial
+/// commands. This is a static description of the rule's actions, not a
+/// simulation of the engine.
+fn summarize_actions(rule: &Rule, params: &toml::Table) -> Vec<String> {
+    let Some(apply) = &rule.apply else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    for action in &apply.actions {
+        lines.extend(describe_action(action, params));
+    }
+    lines
+}
+
+fn describe_action(action: &Action, params: &toml::Table) -> Vec<String> {
+    let render_path = |value: &str| -> String {
+        match adarga_core::render(value, params) {
+            Ok(rendered) if !rendered.trim().is_empty() => rendered,
+            _ => {
+                let vars = referenced_params(value);
+                match vars.first() {
+                    Some(var) => format!("configured file (pending: {var} is not set)"),
+                    None => "configured file".to_string(),
+                }
+            }
+        }
+    };
+    match action {
+        Action::WriteFile { path, mode, .. } => {
+            vec![format!("write {} (mode {mode})", render_path(path))]
+        }
+        Action::InstallPackages {
+            names, optional, ..
+        } => {
+            let label = if *optional {
+                "install packages (optional)"
+            } else {
+                "install packages"
+            };
+            vec![format!("{label}: {}", names.join(", "))]
+        }
+        Action::Command { argv, .. } => {
+            let intent = describe_command_intent(argv);
+            match condition_state(action, params) {
+                ConditionState::Active => {
+                    let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                    if let Some(var) = missing_var(&argv_refs, params) {
+                        return vec![format!(
+                            "{intent}: pending configuration value {var} (not set)"
+                        )];
+                    }
+                    let mut rendered = Vec::with_capacity(argv.len());
+                    for part in argv {
+                        match adarga_core::render(part, params) {
+                            Ok(value) if !(value.is_empty() && contains_template(part)) => {
+                                rendered.push(value)
+                            }
+                            _ => {
+                                return vec![format!(
+                                    "{intent}: pending configuration value (not set)"
+                                )];
+                            }
+                        }
+                    }
+                    vec![describe_resolved_command(&rendered)]
+                }
+                ConditionState::Skipped { expr } | ConditionState::Unresolved { expr } => {
+                    vec![describe_condition(&intent, &expr, params)]
+                }
+            }
+        }
+        Action::CommandEach {
+            argv_template,
+            list,
+            ..
+        } => {
+            let intent = describe_command_each_intent(argv_template, list);
+            match condition_state(action, params) {
+                ConditionState::Active => match lookup_param(params, list) {
+                    Some(toml::Value::Array(elements)) => {
+                        if elements.is_empty() {
+                            vec![format!("{intent}: nothing to do because {list} is empty")]
+                        } else {
+                            let mut lines = Vec::new();
+                            for element in elements {
+                                let mut item_params = params.clone();
+                                match toml::Value::try_from(element.clone()) {
+                                    Ok(value) => {
+                                        item_params.insert("item".to_string(), value);
+                                    }
+                                    Err(_) => {
+                                        lines.push(format!(
+                                            "{intent}: one item could not be described"
+                                        ));
+                                        continue;
+                                    }
+                                }
+                                let mut rendered = Vec::new();
+                                let mut ok = true;
+                                for part in argv_template {
+                                    match adarga_core::render(part, &item_params) {
+                                        Ok(value)
+                                            if !(value.is_empty() && contains_template(part)) =>
+                                        {
+                                            rendered.push(value)
+                                        }
+                                        _ => {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if ok {
+                                    lines.push(describe_resolved_command(&rendered));
+                                } else {
+                                    lines.push(format!(
+                                        "{intent}: an item is missing a required value"
+                                    ));
+                                }
+                            }
+                            lines
+                        }
+                    }
+                    None | Some(_) => vec![format!(
+                        "{intent}: pending configuration value {list} (not set)"
+                    )],
+                },
+                ConditionState::Skipped { expr } | ConditionState::Unresolved { expr } => {
+                    vec![describe_condition(&intent, &expr, params)]
+                }
+            }
+        }
+        Action::EnableService { name, .. } => vec![format!("enable service {name}")],
+        Action::RestartService { name, .. } => vec![format!("restart service {name}")],
+        Action::ReloadService { name, .. } => vec![format!("reload service {name}")],
+        Action::DisableService {
+            name, if_present, ..
+        } => vec![format!(
+            "disable service {name}{}",
+            if *if_present { " (if present)" } else { "" }
+        )],
+        Action::FileMode { path, mode, .. } => {
+            vec![format!("set mode {mode} on {}", render_path(path))]
+        }
+        Action::FileOwner {
+            path, owner, group, ..
+        } => vec![format!(
+            "set owner {owner}:{group} on {}",
+            render_path(path)
+        )],
     }
 }
 
@@ -303,6 +667,121 @@ impl RunsModel {
     }
 }
 
+/// The audit headline shared by Home and Results: the coverage is the
+/// primary signal, failures are prioritized, and a zero-checked audit
+/// never reads as a success.
+pub fn audit_headline(counts: &StatusCounts, total: usize) -> String {
+    let checked = counts.pass + counts.fixed + counts.failed + counts.error;
+    let issues = counts.failed + counts.error;
+    if checked == 0 {
+        "No rules checked".to_string()
+    } else if issues > 0 {
+        format!(
+            "{issues} issue{} to review",
+            if issues == 1 { "" } else { "s" }
+        )
+    } else if counts.skipped > 0 {
+        format!("Partial audit · {checked} of {total} checked")
+    } else {
+        format!("All {total} rules pass")
+    }
+}
+
+/// Home subtitle for the "View results" entry: the shared headline, plus
+/// explicit partial coverage when failures are prioritized over skipped
+/// rules, so the user sees both the problem and the coverage.
+pub fn audit_home_subtitle(counts: &StatusCounts, total: usize) -> String {
+    let headline = audit_headline(counts, total);
+    let checked = counts.pass + counts.fixed + counts.failed + counts.error;
+    let issues = counts.failed + counts.error;
+    if issues > 0 && checked < total {
+        format!("{headline} · {checked} of {total} checked")
+    } else {
+        headline
+    }
+}
+
+/// Which subset the Results screen shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResultsFilter {
+    /// Only the rules that need attention (fail + error).
+    Issues,
+    /// Every audited rule.
+    #[default]
+    All,
+}
+
+/// Results screen state: the audit outcome sorted so the most important
+/// problems come first, with an Issues/All filter and a cursor.
+#[derive(Debug, Clone, Default)]
+pub struct ResultsModel {
+    pub filter: ResultsFilter,
+    pub cursor: usize,
+}
+
+/// Rank for sorting results: problems (fail/error) first by descending
+/// severity, then the remaining states, then rules not yet audited.
+fn result_rank(row: &RuleRow) -> u8 {
+    match row.status {
+        Some(RuleStatus::Failed | RuleStatus::Error) => 0,
+        Some(RuleStatus::Skipped) => 1,
+        Some(RuleStatus::Planned) => 2,
+        Some(RuleStatus::Pass | RuleStatus::Fixed) => 3,
+        None => 4,
+    }
+}
+
+fn severity_order(severity: &str) -> u8 {
+    match severity {
+        "high" => 0,
+        "medium" => 1,
+        "low" => 2,
+        _ => 3,
+    }
+}
+
+impl ResultsModel {
+    /// The audited rows in display order: problems first (descending
+    /// severity), then the rest, stable by id within each group.
+    pub fn sorted<'a>(&self, rows: &'a [RuleRow]) -> Vec<&'a RuleRow> {
+        let mut ordered: Vec<&RuleRow> = rows.iter().filter(|r| r.status.is_some()).collect();
+        ordered.sort_by(|a, b| {
+            result_rank(a)
+                .cmp(&result_rank(b))
+                .then_with(|| severity_order(&a.severity).cmp(&severity_order(&b.severity)))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        ordered
+    }
+
+    /// The rows passing the current Issues/All filter.
+    pub fn visible<'a>(&self, rows: &'a [RuleRow]) -> Vec<&'a RuleRow> {
+        self.sorted(rows)
+            .into_iter()
+            .filter(|r| match self.filter {
+                ResultsFilter::Issues => {
+                    matches!(r.status, Some(RuleStatus::Failed | RuleStatus::Error))
+                }
+                ResultsFilter::All => true,
+            })
+            .collect()
+    }
+
+    pub fn move_cursor(&mut self, delta: i32, len: usize) {
+        if len == 0 {
+            self.cursor = 0;
+            return;
+        }
+        let cursor = self.cursor as i32 + delta;
+        self.cursor = cursor.clamp(0, len as i32 - 1) as usize;
+    }
+
+    /// The row under the cursor (of the filtered view).
+    pub fn focused<'a>(&self, rows: &'a [RuleRow]) -> Option<&'a RuleRow> {
+        self.visible(rows).get(self.cursor).copied()
+    }
+}
+
 /// One progress entry of the Apply screen: the rule, its current phase
 /// and its final status once known.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -392,6 +871,198 @@ impl ProgressModel {
 mod tests {
     use super::*;
 
+    fn counts(failed: usize, error: usize, pass: usize, skipped: usize) -> StatusCounts {
+        StatusCounts {
+            pass,
+            fixed: 0,
+            failed,
+            skipped,
+            error,
+            planned: 0,
+        }
+    }
+
+    #[test]
+    fn audit_headline_covers_partial_no_check_and_issues() {
+        // 1 pass + 15 skipped is a partial audit, never "no failures".
+        assert_eq!(
+            audit_headline(&counts(0, 0, 1, 15), 16),
+            "Partial audit · 1 of 16 checked"
+        );
+        // Zero checked rules is explicit, never a success.
+        assert_eq!(audit_headline(&counts(0, 0, 0, 16), 16), "No rules checked");
+        // Failures are prioritized.
+        assert_eq!(
+            audit_headline(&counts(2, 0, 1, 0), 16),
+            "2 issues to review"
+        );
+        // A clean full audit passes.
+        assert_eq!(
+            audit_headline(&counts(0, 0, 16, 0), 16),
+            "All 16 rules pass"
+        );
+    }
+
+    #[test]
+    fn audit_home_subtitle_adds_partial_coverage_only_with_issues() {
+        // Partial coverage with a failure: both the issue and the coverage.
+        assert_eq!(
+            audit_home_subtitle(&counts(1, 0, 0, 1), 2),
+            "1 issue to review · 1 of 2 checked"
+        );
+        // No issues: the partial headline already carries the coverage.
+        assert_eq!(
+            audit_home_subtitle(&counts(0, 0, 1, 15), 16),
+            "Partial audit · 1 of 16 checked"
+        );
+        // Zero checked: still explicit, never a success.
+        assert_eq!(
+            audit_home_subtitle(&counts(0, 0, 0, 16), 16),
+            "No rules checked"
+        );
+    }
+
+    fn firewall_params(ports: Vec<i64>, trusted: Option<&str>) -> toml::Table {
+        let mut firewall = toml::Table::new();
+        firewall.insert(
+            "allowed_ports".to_string(),
+            toml::Value::Array(ports.into_iter().map(toml::Value::Integer).collect()),
+        );
+        if let Some(iface) = trusted {
+            firewall.insert(
+                "trusted_interface".to_string(),
+                toml::Value::String(iface.to_string()),
+            );
+        }
+        let mut params = toml::Table::new();
+        params.insert("firewall".to_string(), toml::Value::Table(firewall));
+        params
+    }
+
+    fn firewall_actions() -> Vec<Action> {
+        vec![
+            Action::InstallPackages {
+                names: vec!["ufw".to_string()],
+                optional: false,
+                when: None,
+            },
+            Action::Command {
+                argv: vec![
+                    "ufw".to_string(),
+                    "default".to_string(),
+                    "deny".to_string(),
+                    "incoming".to_string(),
+                ],
+                failure: Default::default(),
+                when: None,
+            },
+            Action::CommandEach {
+                argv_template: vec![
+                    "ufw".to_string(),
+                    "allow".to_string(),
+                    "{{ item }}/tcp".to_string(),
+                ],
+                list: "firewall.allowed_ports".to_string(),
+                failure: Default::default(),
+                when: None,
+            },
+            Action::Command {
+                argv: vec![
+                    "ufw".to_string(),
+                    "allow".to_string(),
+                    "in".to_string(),
+                    "on".to_string(),
+                    "{{ firewall.trusted_interface }}".to_string(),
+                ],
+                failure: Default::default(),
+                when: Some("{{ firewall.trusted_interface != '' }}".to_string()),
+            },
+            Action::Command {
+                argv: vec![
+                    "ufw".to_string(),
+                    "--force".to_string(),
+                    "enable".to_string(),
+                ],
+                failure: Default::default(),
+                when: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn firewall_changes_show_real_ports_and_human_condition() {
+        let params = firewall_params(vec![22, 80, 443], Some(""));
+        let lines: Vec<String> = firewall_actions()
+            .iter()
+            .flat_map(|action| describe_action(action, &params))
+            .collect();
+        let joined = lines.join("\n");
+        assert!(!joined.contains("{{"), "literal template leaked: {joined}");
+        assert!(
+            !joined.contains("allow in on"),
+            "partial command leaked: {joined}"
+        );
+        assert!(joined.contains("port 22"), "{joined}");
+        assert!(joined.contains("port 80"), "{joined}");
+        assert!(joined.contains("port 443"), "{joined}");
+        assert!(
+            joined.contains("skipped until firewall.trusted_interface is set"),
+            "condition and pending data must be human: {joined}"
+        );
+    }
+
+    #[test]
+    fn firewall_changes_use_known_truste_interface_value() {
+        let params = firewall_params(vec![22], Some("eth1"));
+        let lines: Vec<String> = firewall_actions()
+            .iter()
+            .flat_map(|action| describe_action(action, &params))
+            .collect();
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("trusted interface eth1 (ufw allow in on eth1)"),
+            "{joined}"
+        );
+        assert!(!joined.contains("skipped until"), "{joined}");
+    }
+
+    #[test]
+    fn firewall_changes_with_empty_ports_say_nothing_to_open() {
+        let params = firewall_params(vec![], Some(""));
+        let lines: Vec<String> = firewall_actions()
+            .iter()
+            .flat_map(|action| describe_action(action, &params))
+            .collect();
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("firewall.allowed_ports is empty"),
+            "{joined}"
+        );
+        assert!(!joined.contains("{{"), "{joined}");
+        assert!(!joined.contains("port 22"), "{joined}");
+    }
+
+    #[test]
+    fn command_each_without_list_is_pending_not_partial() {
+        let action = Action::CommandEach {
+            argv_template: vec![
+                "ufw".to_string(),
+                "allow".to_string(),
+                "{{ item }}/tcp".to_string(),
+            ],
+            list: "firewall.allowed_ports".to_string(),
+            failure: Default::default(),
+            when: None,
+        };
+        let lines = describe_action(&action, &toml::Table::new());
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("pending configuration value firewall.allowed_ports (not set)"),
+            "{joined}"
+        );
+        assert!(!joined.contains("{{"), "{joined}");
+    }
+
     fn row(id: &str, title: &str) -> RuleRow {
         RuleRow {
             id: id.to_string(),
@@ -405,6 +1076,12 @@ mod tests {
             has_remediation: true,
             status: None,
             message: String::new(),
+            planned_changes: Vec::new(),
+            rollback_note: None,
+            requires_root: true,
+            safe_in_container: true,
+            rollback_supported: true,
+            platform: None,
         }
     }
 

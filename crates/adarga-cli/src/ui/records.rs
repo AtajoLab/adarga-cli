@@ -230,13 +230,10 @@ pub fn record_table(records: &[RuleRecord], ctx: &RenderContext) -> String {
     table.trim_fmt()
 }
 
-/// One-line status summary with consistent, friendly wording (S20):
-/// an attention headline followed by the per-status breakdown.
-pub fn status_summary_line(counts: &StatusCounts, ctx: &RenderContext) -> String {
+/// Per-status breakdown shared by the summary lines (S20).
+fn counts_breakdown(counts: &StatusCounts, ctx: &RenderContext) -> String {
     let p = &ctx.palette;
     let sym = ctx.symbols;
-    let total = counts.pass + counts.fixed + counts.failed + counts.skipped + counts.error;
-    let attention = counts.failed + counts.error;
     let mut parts = Vec::new();
     if counts.pass > 0 {
         parts.push(p.good(format!("{} {} pass", sym.ok(), counts.pass)));
@@ -256,11 +253,21 @@ pub fn status_summary_line(counts: &StatusCounts, ctx: &RenderContext) -> String
     if counts.planned > 0 {
         parts.push(p.warn(format!("{} {} planned", sym.pointer(), counts.planned)));
     }
-    let breakdown = if parts.is_empty() {
+    if parts.is_empty() {
         p.dim("no rules").to_string()
     } else {
         parts.join(p.dim(format!(" {} ", sym.dot())).as_str())
-    };
+    }
+}
+
+/// One-line status summary for apply/dry-run/rollback results: an
+/// attention headline followed by the per-status breakdown.
+pub fn status_summary_line(counts: &StatusCounts, ctx: &RenderContext) -> String {
+    let p = &ctx.palette;
+    let sym = ctx.symbols;
+    let total = counts.pass + counts.fixed + counts.failed + counts.skipped + counts.error;
+    let attention = counts.failed + counts.error;
+    let breakdown = counts_breakdown(counts, ctx);
     let headline = if total == 0 {
         p.dim("no rules to check").to_string()
     } else if attention > 0 {
@@ -286,42 +293,193 @@ pub fn status_summary_line(counts: &StatusCounts, ctx: &RenderContext) -> String
     )
 }
 
-/// The exact command that fixes what failed, honouring the profile and a
-/// possible `--only` restriction.
-pub fn fix_hint(
-    records: &[RuleRecord],
-    profile: &str,
-    only: &[String],
-    ctx: &RenderContext,
-) -> String {
-    let failed: Vec<&str> = records
-        .iter()
-        .filter(|r| matches!(r.status, RuleStatus::Failed | RuleStatus::Error))
-        .map(|r| r.id.as_str())
-        .collect();
-    if failed.is_empty() {
-        return String::new();
-    }
+/// The human `adarga audit` summary line (section 5 of the UX spec): the
+/// coverage is the primary signal, failures are prioritized, and a partial
+/// or zero-checked audit never reads as a success or as `0 issues`.
+pub fn audit_summary_line(counts: &StatusCounts, ctx: &RenderContext) -> String {
     let p = &ctx.palette;
-    let mut lines = Vec::new();
-    let cmd = if only.is_empty() {
-        format!(
-            "adarga apply --profile {profile} --only {}",
-            failed.join(" ")
-        )
+    let sym = ctx.symbols;
+    let total = counts.pass + counts.fixed + counts.failed + counts.skipped + counts.error;
+    let checked = counts.pass + counts.fixed + counts.failed + counts.error;
+    let issues = counts.failed + counts.error;
+    let mut breakdown = counts_breakdown(counts, ctx);
+    // When failures are prioritized, still surface partial coverage.
+    if issues > 0 && checked < total {
+        breakdown.push_str(&format!(
+            "{}{checked} of {total} checked",
+            p.dim(format!(" {} ", sym.dot()))
+        ));
+    }
+    let headline = if total == 0 {
+        p.dim("no rules to check").to_string()
+    } else if checked == 0 {
+        p.warn("No rules checked")
+    } else if issues > 0 {
+        p.bad(format!(
+            "{} {issues} issue{} to review",
+            sym.bad(),
+            if issues == 1 { "" } else { "s" }
+        ))
+    } else if counts.skipped > 0 {
+        p.warn(format!(
+            "{} Partial audit · {checked} of {total} checked",
+            sym.warn()
+        ))
     } else {
-        format!("adarga apply --profile {profile} --only {}", only.join(" "))
+        p.good(format!("{} all {total} rules look good", sym.ok()))
     };
-    // Keep the hint readable: when the command would run long, point at
-    // the interactive flow instead of an oversized command line.
-    let cmd = if cmd.chars().count() > 70 {
-        format!("adarga apply --profile {profile}")
-    } else {
-        cmd
+    format!(
+        "{} {}{} {}",
+        p.heading("Summary:"),
+        headline,
+        p.dim(format!(" {} ", sym.dot())),
+        breakdown
+    )
+}
+
+/// Visible character count after removing ANSI colour sequences.
+fn visible_len(text: &str) -> usize {
+    let mut out = 0;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for c in chars.by_ref() {
+                if c == 'm' {
+                    break;
+                }
+            }
+        } else {
+            out += 1;
+        }
+    }
+    out
+}
+
+fn result_rank(status: RuleStatus) -> u8 {
+    match status {
+        RuleStatus::Failed | RuleStatus::Error => 0,
+        RuleStatus::Skipped => 1,
+        RuleStatus::Planned => 2,
+        RuleStatus::Pass | RuleStatus::Fixed => 3,
+    }
+}
+
+fn severity_rank(severity: &str) -> u8 {
+    match severity {
+        "high" => 0,
+        "medium" => 1,
+        "low" => 2,
+        _ => 3,
+    }
+}
+
+/// One concise result line: marker, status, severity, full id, then the
+/// title, which continues with a hanging indent when it wraps. Returns the
+/// line and the indent width (for the finding message below).
+fn rule_line(record: &RuleRecord, ctx: &RenderContext) -> (String, usize) {
+    let p = &ctx.palette;
+    let sym = ctx.symbols;
+    let (marker, label) = match record.status {
+        RuleStatus::Pass => (sym.ok(), p.status(RuleStatus::Pass)),
+        RuleStatus::Fixed => (sym.ok(), p.status(RuleStatus::Fixed)),
+        RuleStatus::Failed => (sym.bad(), p.status(RuleStatus::Failed)),
+        RuleStatus::Error => (sym.bad(), p.status(RuleStatus::Error)),
+        RuleStatus::Skipped => (sym.warn(), p.status(RuleStatus::Skipped)),
+        RuleStatus::Planned => (sym.pointer(), p.status(RuleStatus::Planned)),
     };
-    lines.push(format!("{} {}", p.heading("Next step:"), p.accent(cmd)));
-    lines.push(p.dim("Preview the changes first with `adarga apply --dry-run`."));
-    lines.join("\n")
+    let prefix = format!(
+        "  {marker} {label}  {:<7} {}",
+        record.severity,
+        super::sanitize(&record.id)
+    );
+    let indent = visible_len(&prefix);
+    let rest_width = (ctx.width as usize).saturating_sub(indent).max(10);
+    let title = wrap_at_word_boundaries(&super::sanitize(&record.title), rest_width);
+    let lines: Vec<String> = title.lines().map(str::to_string).collect();
+    let first = format!("{prefix} — {}", lines.first().cloned().unwrap_or_default());
+    let mut out = first;
+    let pad = " ".repeat(indent);
+    for rest in lines.into_iter().skip(1) {
+        out.push('\n');
+        out.push_str(&pad);
+        out.push_str(&rest);
+    }
+    (out, indent)
+}
+
+/// Human `adarga audit` text (section 5 of the UX spec): the summary comes
+/// first, then one concise line per rule with problems (fail/error) before
+/// correct rules, and a single next step that inspects the first problem.
+/// No grid and no per-row references. Plain and JSON flags, exit codes and
+/// redirected output are unaffected (this is only the text renderer).
+pub fn audit_text(records: &[RuleRecord], ctx: &RenderContext) -> String {
+    let counts = adarga_core::count_statuses(records);
+    let mut out = audit_summary_line(&counts, ctx);
+    out.push('\n');
+
+    let mut ordered: Vec<&RuleRecord> = records.iter().collect();
+    ordered.sort_by(|a, b| {
+        result_rank(a.status)
+            .cmp(&result_rank(b.status))
+            .then_with(|| severity_rank(&a.severity).cmp(&severity_rank(&b.severity)))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    for record in &ordered {
+        let (line, indent) = rule_line(record, ctx);
+        out.push_str(&line);
+        out.push('\n');
+        if matches!(record.status, RuleStatus::Failed | RuleStatus::Error) {
+            let pad = " ".repeat(indent);
+            for line in record.message.lines() {
+                let clean = super::sanitize(line).trim().to_string();
+                if !clean.is_empty() {
+                    out.push_str(&format!("{pad}{clean}\n"));
+                }
+            }
+        }
+    }
+
+    // When every skipped rule shares one reason, say it once instead of
+    // repeating it per rule.
+    let skipped: Vec<&RuleRecord> = ordered
+        .iter()
+        .filter(|r| r.status == RuleStatus::Skipped)
+        .copied()
+        .collect();
+    if !skipped.is_empty() {
+        let mut reasons: Vec<&str> = skipped
+            .iter()
+            .map(|r| r.message.as_str())
+            .filter(|m| !m.is_empty())
+            .collect();
+        reasons.sort_unstable();
+        reasons.dedup();
+        if reasons.len() == 1 {
+            out.push('\n');
+            out.push_str(
+                &ctx.palette
+                    .warn(format!("Skipped because: {}", super::sanitize(reasons[0]))),
+            );
+            out.push('\n');
+        }
+    }
+
+    // A single next step: inspect the first problem when one exists.
+    if let Some(first) = ordered
+        .iter()
+        .find(|r| matches!(r.status, RuleStatus::Failed | RuleStatus::Error))
+    {
+        out.push('\n');
+        out.push_str(&format!(
+            "{} {}",
+            ctx.palette.heading("Next step:"),
+            ctx.palette
+                .accent(format!("adarga rules show {}", first.id))
+        ));
+        out.push('\n');
+    }
+    out
 }
 
 #[cfg(test)]
@@ -476,30 +634,90 @@ mod tests {
     }
 
     #[test]
-    fn fix_hint_names_the_failed_rule_ids() {
+    fn audit_summary_line_reports_partial_coverage_with_issues() {
         let ctx = RenderContext::plain();
-        let out = fix_hint(
-            &[record("ssh.hardening", RuleStatus::Failed, "high")],
-            "base",
-            &[],
+        let line = audit_summary_line(
+            &StatusCounts {
+                pass: 0,
+                fixed: 0,
+                failed: 1,
+                skipped: 1,
+                error: 0,
+                planned: 0,
+            },
             &ctx,
         );
-        assert!(
-            out.contains("adarga apply --profile base --only ssh.hardening"),
-            "{out}"
-        );
-        assert!(out.contains("--dry-run"));
+        assert!(line.contains("1 issue to review"), "{line}");
+        assert!(line.contains("1 of 2 checked"), "{line}");
     }
 
     #[test]
-    fn fix_hint_is_empty_when_everything_passed() {
+    fn audit_summary_line_never_reads_success_when_nothing_was_checked() {
         let ctx = RenderContext::plain();
-        let out = fix_hint(
-            &[record("ssh.hardening", RuleStatus::Pass, "high")],
-            "base",
-            &[],
+        for counts in [
+            StatusCounts {
+                pass: 0,
+                fixed: 0,
+                failed: 0,
+                skipped: 16,
+                error: 0,
+                planned: 0,
+            },
+            StatusCounts {
+                pass: 1,
+                fixed: 0,
+                failed: 0,
+                skipped: 15,
+                error: 0,
+                planned: 0,
+            },
+        ] {
+            let line = audit_summary_line(&counts, &ctx);
+            assert!(!line.contains("look good"), "{line}");
+            assert!(!line.contains("0 issues"), "{line}");
+            if counts.pass == 0 {
+                assert!(line.contains("No rules checked"), "{line}");
+            } else {
+                assert!(line.contains("Partial audit · 1 of 16 checked"), "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn audit_text_puts_summary_first_and_problems_before_pass() {
+        let ctx = RenderContext::plain();
+        let out = audit_text(
+            &[
+                record("ssh.hardening", RuleStatus::Failed, "high"),
+                record("banner.legal", RuleStatus::Pass, "low"),
+                record("firewall.ufw", RuleStatus::Failed, "medium"),
+            ],
             &ctx,
         );
-        assert!(out.is_empty());
+        let summary = out.find("Summary:").expect("summary first");
+        let first_fail = out.find("ssh.hardening").expect("a rule line");
+        let pass = out.find("banner.legal").expect("a pass line");
+        assert!(summary < first_fail, "summary before rules: {out}");
+        assert!(first_fail < pass, "fail before pass: {out}");
+        assert!(
+            out.contains("adarga rules show ssh.hardening"),
+            "next step inspects first problem: {out}"
+        );
+        assert!(!out.contains('\u{1b}'), "plain output has no ANSI: {out}");
+    }
+
+    #[test]
+    fn audit_text_dedups_a_single_skip_reason() {
+        let ctx = RenderContext::plain();
+        let mut records = vec![
+            record("ssh.hardening", RuleStatus::Skipped, "high"),
+            record("banner.legal", RuleStatus::Skipped, "low"),
+        ];
+        for r in &mut records {
+            r.message = "requires root".to_string();
+        }
+        let out = audit_text(&records, &ctx);
+        assert_eq!(out.matches("requires root").count(), 1, "{out}");
+        assert!(out.contains("Skipped because"), "{out}");
     }
 }

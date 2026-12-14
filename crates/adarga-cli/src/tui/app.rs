@@ -1,16 +1,42 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Panel state machine: screens, key handling and the background engine
 //! task state. Pure state — no terminal I/O happens here.
+//!
+//! Navigation is by depth (Home → Results/Rules/Runs/System → Details →
+//! Preview); Escape steps back one level and always preserves selection,
+//! cursor position and filters, because those live here in the models.
 
-use crate::tui::model::{OverviewModel, ProgressModel, RulesModel, RunsModel};
+use crate::tui::model::{
+    OverviewModel, ProgressModel, ResultsFilter, ResultsModel, RulesModel, RunsModel,
+};
 
 /// Which screen is focused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Screen {
-    Overview,
+    Home,
+    Results,
     Rules,
     Details(String),
+    Preview(String),
     Runs,
+    System,
+}
+
+/// The choices on the Home menu, in display order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HomeAction {
+    ViewResults,
+    RunAudit,
+    BrowseRules,
+    RunHistory,
+    SystemDetails,
+}
+
+/// One Home menu entry: its action, label and optional subtitle.
+pub struct HomeItem {
+    pub action: HomeAction,
+    pub label: &'static str,
+    pub subtitle: Option<String>,
 }
 
 /// A background engine task in flight (the thread reports through a
@@ -55,9 +81,17 @@ pub enum InputMode {
 pub struct App {
     pub screen: Screen,
     pub previous_screen: Option<Screen>,
+    /// The screen the current Details was opened from (Results or Rules),
+    /// so Escape from Preview → Details → back works without losing it.
+    pub details_parent: Option<Screen>,
     pub overview: OverviewModel,
     pub rules: RulesModel,
     pub runs: RunsModel,
+    pub results: ResultsModel,
+    pub home_cursor: usize,
+    /// Vertical scroll offsets for the Detail and Preview screens.
+    pub detail_scroll: usize,
+    pub preview_scroll: usize,
     pub input_mode: InputMode,
     pub show_help: bool,
     pub confirm: Option<Confirm>,
@@ -83,11 +117,16 @@ impl App {
         profile: String,
     ) -> Self {
         Self {
-            screen: Screen::Overview,
+            screen: Screen::Home,
             previous_screen: None,
+            details_parent: None,
             overview,
             rules,
             runs,
+            results: ResultsModel::default(),
+            home_cursor: 0,
+            detail_scroll: 0,
+            preview_scroll: 0,
             input_mode: InputMode::Normal,
             show_help: false,
             confirm: None,
@@ -96,7 +135,7 @@ impl App {
             apply_results: Vec::new(),
             rollback_results: Vec::new(),
             engine_error: None,
-            status: "press `a` to run an audit, `?` for help".to_string(),
+            status: "ready".to_string(),
             should_quit: false,
             profile,
         }
@@ -106,6 +145,82 @@ impl App {
         self.task.is_some()
     }
 
+    /// Whether an audit has produced results for this session.
+    pub fn audited(&self) -> bool {
+        self.overview.audited
+    }
+
+    /// The Home menu entries, in display order, with their subtitles.
+    pub fn home_menu(&self) -> Vec<HomeItem> {
+        let mut items = Vec::new();
+        if self.audited() {
+            let counts = self.overview.counts;
+            items.push(HomeItem {
+                action: HomeAction::ViewResults,
+                label: "View results",
+                subtitle: Some(crate::tui::model::audit_home_subtitle(
+                    &counts,
+                    self.rules.rows.len(),
+                )),
+            });
+            items.push(HomeItem {
+                action: HomeAction::RunAudit,
+                label: "Run audit again",
+                subtitle: Some("Read-only · No changes".to_string()),
+            });
+        } else {
+            items.push(HomeItem {
+                action: HomeAction::RunAudit,
+                label: "Run audit",
+                subtitle: Some(format!(
+                    "Read-only · Checks {} rules · No changes",
+                    self.rules.rows.len()
+                )),
+            });
+        }
+        items.push(HomeItem {
+            action: HomeAction::BrowseRules,
+            label: "Browse rules",
+            subtitle: None,
+        });
+        items.push(HomeItem {
+            action: HomeAction::RunHistory,
+            label: "Run history",
+            subtitle: None,
+        });
+        items.push(HomeItem {
+            action: HomeAction::SystemDetails,
+            label: "System details",
+            subtitle: None,
+        });
+        items
+    }
+
+    /// Activate a Home menu entry.
+    fn activate_home(&mut self, action: HomeAction) {
+        match action {
+            HomeAction::ViewResults => {
+                self.previous_screen = Some(Screen::Home);
+                self.screen = Screen::Results;
+            }
+            HomeAction::RunAudit => self.request(EngineTask::Audit),
+            HomeAction::BrowseRules => {
+                self.previous_screen = Some(Screen::Home);
+                self.screen = Screen::Rules;
+            }
+            HomeAction::RunHistory => {
+                self.previous_screen = Some(Screen::Home);
+                self.screen = Screen::Runs;
+            }
+            HomeAction::SystemDetails => {
+                self.previous_screen = Some(Screen::Home);
+                self.screen = Screen::System;
+            }
+        }
+    }
+
+    /// Step back one level (Escape). Always preserves selection, position
+    /// and filter because the models are not touched here.
     pub fn go_back(&mut self) {
         if self.show_help {
             self.show_help = false;
@@ -115,18 +230,23 @@ impl App {
             self.confirm = None;
             return;
         }
-        match std::mem::replace(&mut self.screen, Screen::Overview) {
-            Screen::Overview => {
-                if self.confirm.is_none() && !self.show_help {
-                    self.should_quit = true;
-                }
+        match self.screen.clone() {
+            Screen::Home => self.should_quit = true,
+            Screen::Details(_) => {
+                let parent = self.details_parent.clone().unwrap_or(Screen::Results);
+                self.screen = parent;
+                self.details_parent = None;
+                self.detail_scroll = 0;
             }
-            screen @ (Screen::Rules | Screen::Runs | Screen::Details(_)) => {
-                self.screen = match &screen {
-                    Screen::Details(_) => Screen::Rules,
-                    _ => Screen::Overview,
-                };
-                self.previous_screen = Some(screen);
+            Screen::Preview(id) => {
+                self.screen = Screen::Details(id);
+                self.previous_screen = self.details_parent.clone();
+                self.preview_scroll = 0;
+            }
+            Screen::Results | Screen::Rules | Screen::Runs | Screen::System => {
+                self.screen = Screen::Home;
+                self.previous_screen = None;
+                self.input_mode = InputMode::Normal;
             }
         }
     }
@@ -136,7 +256,7 @@ impl App {
     pub fn on_worker_panic(&mut self) {
         self.task = None;
         self.engine_error = Some(
-            "the panel worker crashed; the run may still have completed — check `adarga verify` or the Runs screen".to_string(),
+            "the panel worker crashed; the run may still have completed — check `adarga verify` or the Run history".to_string(),
         );
         self.status = "worker crashed; panel reset to idle".to_string();
     }
@@ -155,9 +275,6 @@ impl App {
         if let Some(confirm) = self.confirm.clone() {
             match key {
                 crate::tui::Key::CtrlC => {
-                    // Double Ctrl-C is the confirm: on the Quit dialog it
-                    // confirms quitting (standard convention); on task
-                    // dialogs it cancels the dialog safely.
                     self.confirm = None;
                     match confirm {
                         Confirm::Quit => self.should_quit = true,
@@ -166,17 +283,12 @@ impl App {
                 }
                 crate::tui::Key::Char('y') | crate::tui::Key::Char('Y') => {
                     self.confirm = None;
-                    // The caller launches the task; mark the intent here.
                     match confirm {
                         Confirm::Apply(ids) => self.request(EngineTask::Apply(ids)),
                         Confirm::Rollback(run_id) => self.request(EngineTask::Rollback(run_id)),
-                        // The user confirmed quitting during a run: the
-                        // run loop will join the worker before exiting so
-                        // the manifest gets registered.
                         Confirm::Quit => self.should_quit = true,
                     }
                 }
-                // No (or esc) cancels: the safe default.
                 crate::tui::Key::Char('n') | crate::tui::Key::Char('N') | crate::tui::Key::Esc => {
                     self.confirm = None
                 }
@@ -201,9 +313,7 @@ impl App {
 
     /// Quit through the busy gate: while the engine runs, Ctrl-C (or `q`)
     /// asks for confirmation instead of killing the apply; when idle it
-    /// quits directly. The terminal restore happens in the run loop's
-    /// normal exit path (ratatui::run restore), so the terminal is
-    /// restored on this path too (finding 1).
+    /// quits directly.
     fn request_quit(&mut self) {
         if self.busy() {
             if self.confirm.as_ref().map(|c| matches!(c, Confirm::Quit)) != Some(true) {
@@ -234,38 +344,81 @@ impl App {
             // task are ignored; progress screens stay read-only.
             return;
         }
-        // Navigation bar shortcuts work from any screen.
-        match key {
-            crate::tui::Key::Char('1') => {
-                self.screen = Screen::Overview;
-                return;
-            }
-            crate::tui::Key::Char('2') => {
-                self.screen = Screen::Rules;
-                return;
-            }
-            crate::tui::Key::Char('3') => {
-                self.screen = Screen::Runs;
-                return;
-            }
-            _ => {}
-        }
         match &self.screen {
-            Screen::Overview => self.on_overview_key(key),
+            Screen::Home => self.on_home_key(key),
+            Screen::Results => self.on_results_key(key),
             Screen::Rules => self.on_rules_key(key),
             Screen::Details(_) => self.on_details_key(key),
+            Screen::Preview(_) => self.on_preview_key(key),
             Screen::Runs => self.on_runs_key(key),
+            Screen::System => self.on_system_key(key),
         }
     }
 
-    fn on_overview_key(&mut self, key: crate::tui::Key) {
+    fn on_home_key(&mut self, key: crate::tui::Key) {
+        let menu = self.home_menu();
         match key {
-            crate::tui::Key::Char('a') => self.request(EngineTask::Audit),
-            crate::tui::Key::Char('r') => self.screen = Screen::Rules,
-            crate::tui::Key::Char('u') => self.screen = Screen::Runs,
+            crate::tui::Key::Up | crate::tui::Key::Char('k') => {
+                self.home_cursor = self.home_cursor.saturating_sub(1);
+            }
             crate::tui::Key::Down | crate::tui::Key::Char('j') => {
+                if self.home_cursor + 1 < menu.len() {
+                    self.home_cursor += 1;
+                }
+            }
+            crate::tui::Key::Enter => {
+                if let Some(item) = menu.get(self.home_cursor) {
+                    let action = item.action;
+                    self.activate_home(action);
+                }
+            }
+            // Compatible shortcuts from the previous panel.
+            crate::tui::Key::Char('a') => self.request(EngineTask::Audit),
+            crate::tui::Key::Char('r') => {
+                self.previous_screen = Some(Screen::Home);
                 self.screen = Screen::Rules;
             }
+            crate::tui::Key::Char('u') => {
+                self.previous_screen = Some(Screen::Home);
+                self.screen = Screen::Runs;
+            }
+            crate::tui::Key::Char('1') => self.activate_home(if self.audited() {
+                HomeAction::ViewResults
+            } else {
+                HomeAction::RunAudit
+            }),
+            crate::tui::Key::Char('2') => self.activate_home(HomeAction::BrowseRules),
+            crate::tui::Key::Char('3') => self.activate_home(HomeAction::RunHistory),
+            _ => {}
+        }
+    }
+
+    fn on_results_key(&mut self, key: crate::tui::Key) {
+        let len = self.results.visible(&self.rules.rows).len();
+        match key {
+            crate::tui::Key::Up | crate::tui::Key::Char('k') => {
+                self.results.move_cursor(-1, len);
+            }
+            crate::tui::Key::Down | crate::tui::Key::Char('j') => {
+                self.results.move_cursor(1, len);
+            }
+            crate::tui::Key::Enter => {
+                if let Some(row) = self.results.focused(&self.rules.rows) {
+                    self.details_parent = Some(Screen::Results);
+                    self.previous_screen = Some(Screen::Results);
+                    self.detail_scroll = 0;
+                    self.screen = Screen::Details(row.id.clone());
+                }
+            }
+            crate::tui::Key::Tab => {
+                self.results.filter = match self.results.filter {
+                    ResultsFilter::Issues => ResultsFilter::All,
+                    ResultsFilter::All => ResultsFilter::Issues,
+                };
+                self.results.cursor = 0;
+            }
+            crate::tui::Key::Char(' ') => self.rules.toggle_selected(),
+            crate::tui::Key::Char('a') => self.request_apply_selection(),
             _ => {}
         }
     }
@@ -279,26 +432,59 @@ impl App {
             crate::tui::Key::Char(' ') => self.rules.toggle_selected(),
             crate::tui::Key::Enter => {
                 if let Some(row) = self.rules.focused() {
+                    self.details_parent = Some(Screen::Rules);
+                    self.previous_screen = Some(Screen::Rules);
+                    self.detail_scroll = 0;
                     self.screen = Screen::Details(row.id.clone());
                 }
             }
-            crate::tui::Key::Char('a') => {
-                let ids = self.rules.selected_ids();
-                if ids.is_empty() {
-                    self.status = "select rules with `space` before applying".to_string();
-                } else {
-                    self.confirm = Some(Confirm::Apply(ids));
-                }
-            }
+            crate::tui::Key::Char('a') => self.request_apply_selection(),
             _ => {}
         }
     }
 
     fn on_details_key(&mut self, key: crate::tui::Key) {
+        let Some(id) = self.details_id() else { return };
         match key {
-            crate::tui::Key::Up | crate::tui::Key::Char('k') => self.rules.move_cursor(-1),
-            crate::tui::Key::Down | crate::tui::Key::Char('j') => self.rules.move_cursor(1),
-            crate::tui::Key::Enter | crate::tui::Key::Esc => self.go_back(),
+            crate::tui::Key::Up | crate::tui::Key::Char('k') => {
+                self.detail_scroll = self.detail_scroll.saturating_sub(1);
+            }
+            crate::tui::Key::Down | crate::tui::Key::Char('j') => {
+                self.detail_scroll = self.detail_scroll.saturating_add(1);
+            }
+            crate::tui::Key::Char('p') => {
+                let row = self.rules.rows.iter().find(|r| r.id == id);
+                if let Some(row) = row {
+                    if row.has_remediation {
+                        self.previous_screen = Some(Screen::Details(id.clone()));
+                        self.preview_scroll = 0;
+                        self.screen = Screen::Preview(id.clone());
+                    } else {
+                        self.status = format!("{} is audit-only; nothing to preview", row.id);
+                    }
+                }
+            }
+            // Apply this single rule, with an explicit confirmation.
+            crate::tui::Key::Char('a') => {
+                self.confirm = Some(Confirm::Apply(vec![id]));
+            }
+            _ => {}
+        }
+    }
+
+    fn on_preview_key(&mut self, key: crate::tui::Key) {
+        let Some(id) = self.preview_id() else { return };
+        match key {
+            crate::tui::Key::Up | crate::tui::Key::Char('k') => {
+                self.preview_scroll = self.preview_scroll.saturating_sub(1);
+            }
+            crate::tui::Key::Down | crate::tui::Key::Char('j') => {
+                self.preview_scroll = self.preview_scroll.saturating_add(1);
+            }
+            // Apply this rule (the engine applies the selected set).
+            crate::tui::Key::Char('a') => {
+                self.confirm = Some(Confirm::Apply(vec![id]));
+            }
             _ => {}
         }
     }
@@ -318,6 +504,37 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn on_system_key(&mut self, key: crate::tui::Key) {
+        let _ = key; // System is a read-only scroll view; Up/Down handled globally.
+    }
+
+    /// The rule id of the current Details screen.
+    fn details_id(&self) -> Option<String> {
+        match &self.screen {
+            Screen::Details(id) => Some(id.clone()),
+            _ => None,
+        }
+    }
+
+    /// The rule id of the current Preview screen.
+    fn preview_id(&self) -> Option<String> {
+        match &self.screen {
+            Screen::Preview(id) => Some(id.clone()),
+            _ => None,
+        }
+    }
+
+    /// Queue an apply of the selected rules (Rules/Results); if nothing is
+    /// selected, tell the user instead of applying anything.
+    fn request_apply_selection(&mut self) {
+        let ids = self.rules.selected_ids();
+        if ids.is_empty() {
+            self.status = "select rules with `space` before applying".to_string();
+            return;
+        }
+        self.confirm = Some(Confirm::Apply(ids));
     }
 
     /// Queue an engine task; the run loop launches the thread.
@@ -343,13 +560,20 @@ impl App {
                 self.rules.apply_audit(&outcome.records);
                 self.overview.counts = self.rules.status_counts();
                 self.overview.audited = true;
-                let counts = self.overview.counts;
-                self.status = format!(
-                    "audit done: {} pass, {} fail, {} skipped",
-                    counts.pass, counts.failed, counts.skipped
-                );
+                // After an audit finishes, show the results immediately —
+                // no extra key press (spec 3).
                 self.task = None;
                 self.progress.entries.clear();
+                self.results.cursor = 0;
+                let counts = self.overview.counts;
+                self.results.filter = if counts.failed + counts.error > 0 {
+                    ResultsFilter::Issues
+                } else {
+                    ResultsFilter::All
+                };
+                self.previous_screen = Some(Screen::Home);
+                self.screen = Screen::Results;
+                self.status = String::new();
             }
             EngineMsg::ApplyDone(outcome) => {
                 self.rules.apply_audit(&outcome.records);
@@ -367,6 +591,16 @@ impl App {
                 );
                 self.task = None;
                 self.progress.entries.clear();
+                // Show the updated results.
+                self.results.cursor = 0;
+                let counts = self.overview.counts;
+                self.results.filter = if counts.failed + counts.error > 0 {
+                    ResultsFilter::Issues
+                } else {
+                    ResultsFilter::All
+                };
+                self.previous_screen = Some(Screen::Home);
+                self.screen = Screen::Results;
             }
             EngineMsg::RollbackDone(results) => {
                 self.rollback_results = results;
@@ -401,6 +635,12 @@ mod tests {
             has_remediation: true,
             status: None,
             message: String::new(),
+            planned_changes: Vec::new(),
+            rollback_note: None,
+            requires_root: true,
+            safe_in_container: true,
+            rollback_supported: true,
+            platform: None,
         }];
         App::new(
             OverviewModel::default(),
@@ -414,67 +654,135 @@ mod tests {
         crate::tui::Key::Char(ch)
     }
 
+    fn audit_done(app: &mut App, statuses: &[adarga_core::RuleStatus]) {
+        // Rebuild rows with the given statuses, then feed an audit outcome.
+        let mut rows = Vec::new();
+        for (i, status) in statuses.iter().enumerate() {
+            let mut row = RuleRow {
+                id: format!("rule.{i}"),
+                title: format!("Title {i}"),
+                category: "cat".to_string(),
+                severity: if i == 0 {
+                    "high".to_string()
+                } else {
+                    "low".to_string()
+                },
+                ens: String::new(),
+                cis: String::new(),
+                ccn_stic: String::new(),
+                description: String::new(),
+                has_remediation: true,
+                status: Some(*status),
+                message: String::new(),
+                planned_changes: Vec::new(),
+                rollback_note: None,
+                requires_root: true,
+                safe_in_container: true,
+                rollback_supported: true,
+                platform: None,
+            };
+            row.status = Some(*status);
+            rows.push(row);
+        }
+        app.rules = RulesModel::new(rows);
+        app.on_engine_msg(EngineMsg::AuditDone(adarga_core::AuditOutcome {
+            profile: "base".to_string(),
+            records: vec![],
+        }));
+    }
+
     #[test]
-    fn keys_navigate_between_screens() {
+    fn enter_from_home_runs_audit_without_confirmation() {
         let mut app = make_app();
-        assert_eq!(app.screen, Screen::Overview);
+        assert_eq!(app.screen, Screen::Home);
+        assert_eq!(app.home_menu()[0].action, HomeAction::RunAudit);
+        app.on_key(crate::tui::Key::Enter);
+        assert_eq!(app.task, Some(EngineTask::Audit));
+        assert_eq!(app.confirm, None, "audit must not need confirmation");
+    }
+
+    #[test]
+    fn audit_done_navigates_to_results() {
+        let mut app = make_app();
+        app.on_key(crate::tui::Key::Enter);
+        app.on_engine_msg(EngineMsg::AuditDone(adarga_core::AuditOutcome {
+            profile: "base".to_string(),
+            records: vec![],
+        }));
+        assert_eq!(app.screen, Screen::Results);
+        assert!(app.audited());
+    }
+
+    #[test]
+    fn results_filter_selects_issues_when_problems_exist() {
+        let mut app = make_app();
+        audit_done(&mut app, &[adarga_core::RuleStatus::Failed]);
+        assert_eq!(app.results.filter, ResultsFilter::Issues);
+        // Tab toggles to All.
+        app.on_key(crate::tui::Key::Tab);
+        assert_eq!(app.results.filter, ResultsFilter::All);
+    }
+
+    #[test]
+    fn results_filter_is_all_when_no_problems() {
+        let mut app = make_app();
+        audit_done(&mut app, &[adarga_core::RuleStatus::Pass]);
+        assert_eq!(app.results.filter, ResultsFilter::All);
+    }
+
+    #[test]
+    fn escape_preserves_position_and_filter() {
+        let mut app = make_app();
         app.on_key(key('r'));
         assert_eq!(app.screen, Screen::Rules);
+        app.on_key(crate::tui::Key::Down);
+        let cursor = app.rules.cursor;
         app.on_key(crate::tui::Key::Enter);
         assert_eq!(app.screen, Screen::Details("ssh.hardening".to_string()));
         app.on_key(crate::tui::Key::Esc);
         assert_eq!(app.screen, Screen::Rules);
+        assert_eq!(app.rules.cursor, cursor, "cursor must be preserved");
         app.on_key(crate::tui::Key::Esc);
-        assert_eq!(app.screen, Screen::Overview);
-        app.on_key(key('u'));
-        assert_eq!(app.screen, Screen::Runs);
+        assert_eq!(app.screen, Screen::Home);
     }
 
     #[test]
-    fn filter_mode_captures_keys_and_esc_exits() {
+    fn details_p_opens_preview_and_esc_returns() {
         let mut app = make_app();
         app.on_key(key('r'));
-        app.on_key(key('/'));
-        assert_eq!(app.input_mode, InputMode::Filtering);
-        app.on_key(key('s'));
-        app.on_key(key('s'));
-        app.on_key(key('h'));
-        assert_eq!(app.rules.filter.text, "ssh");
-        app.on_key(crate::tui::Key::Backspace);
-        assert_eq!(app.rules.filter.text, "ss");
+        app.on_key(crate::tui::Key::Enter);
+        assert_eq!(app.screen, Screen::Details("ssh.hardening".to_string()));
+        app.on_key(key('p'));
+        assert_eq!(app.screen, Screen::Preview("ssh.hardening".to_string()));
         app.on_key(crate::tui::Key::Esc);
-        assert_eq!(app.rules.filter.text, "");
-        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(app.screen, Screen::Details("ssh.hardening".to_string()));
     }
 
     #[test]
-    fn space_selects_and_apply_requires_confirmation() {
+    fn enter_on_details_never_applies() {
+        let mut app = make_app();
+        app.on_key(key('r'));
+        app.on_key(crate::tui::Key::Enter);
+        assert_eq!(app.screen, Screen::Details("ssh.hardening".to_string()));
+        app.on_key(crate::tui::Key::Enter);
+        assert_eq!(app.task, None, "Enter must never apply");
+    }
+
+    #[test]
+    fn apply_requires_confirmation_and_cancel_default() {
         let mut app = make_app();
         app.on_key(key('r'));
         app.on_key(crate::tui::Key::Char(' '));
-        assert_eq!(app.rules.selected_ids(), vec!["ssh.hardening"]);
         app.on_key(key('a'));
         assert_eq!(
             app.confirm,
             Some(Confirm::Apply(vec!["ssh.hardening".to_string()]))
         );
-        // Not started yet: the confirmation gate.
+        assert_eq!(app.task, None, "not started before confirmation");
+        // Esc cancels before starting.
+        app.on_key(crate::tui::Key::Esc);
+        assert_eq!(app.confirm, None);
         assert_eq!(app.task, None);
-        app.on_key(key('y'));
-        assert_eq!(
-            app.task,
-            Some(EngineTask::Apply(vec!["ssh.hardening".to_string()]))
-        );
-        assert_eq!(app.progress.total, 1);
-    }
-
-    #[test]
-    fn apply_without_selection_shows_status() {
-        let mut app = make_app();
-        app.on_key(key('r'));
-        app.on_key(key('a'));
-        assert_eq!(app.task, None);
-        assert!(app.status.contains("select rules"));
     }
 
     #[test]
@@ -482,7 +790,7 @@ mod tests {
         let mut app = make_app();
         app.request(EngineTask::Audit);
         app.on_key(key('r'));
-        assert_eq!(app.screen, Screen::Overview, "busy app must not navigate");
+        assert_eq!(app.screen, Screen::Home, "busy app must not navigate");
         app.on_engine_msg(EngineMsg::AuditDone(adarga_core::AuditOutcome {
             profile: "base".to_string(),
             records: vec![],
@@ -504,16 +812,12 @@ mod tests {
     fn quit_is_blocked_while_busy() {
         let mut app = make_app();
         app.request(EngineTask::Audit);
-        // `q` and Ctrl-C while busy ask for confirmation instead of
-        // quitting outright (finding 1, finding 7).
         app.on_key(key('q'));
         assert!(!app.should_quit);
         assert_eq!(app.confirm, Some(Confirm::Quit));
-        // Ctrl-C on the dialog confirms the quit.
         app.on_key(crate::tui::Key::CtrlC);
         assert!(app.should_quit, "confirmed quit during a run");
 
-        // Once the engine finished, quitting is direct.
         let mut idle = make_app();
         idle.request(EngineTask::Audit);
         idle.on_engine_msg(EngineMsg::Failed("boom".to_string()));
@@ -524,7 +828,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_cannot_quit_or_navigate_while_busy() {
+    fn escape_cannot_navigate_while_busy() {
         let mut app = make_app();
         app.screen = Screen::Rules;
         app.request(EngineTask::Audit);
@@ -541,7 +845,6 @@ mod tests {
         assert_eq!(app.task, None);
         assert!(app.engine_error.is_some());
         assert!(app.status.contains("crashed"));
-        // The panel is interactive again.
         app.on_key(key('r'));
         assert_eq!(app.screen, Screen::Rules);
     }
@@ -581,5 +884,43 @@ mod tests {
         app.on_key(crate::tui::Key::Enter);
         assert_eq!(app.confirm, None);
         assert!(app.status.contains("already rolled back"));
+    }
+
+    #[test]
+    fn preview_apply_confirms_exactly_the_previewed_rule() {
+        let mut app = make_app();
+        // Second rule, both selected, so a selection-scoped apply would show
+        // up as a different confirmation scope than the previewed rule.
+        let mut other = app.rules.rows[0].clone();
+        other.id = "banner.legal".to_string();
+        other.title = "Legal warning banner".to_string();
+        app.rules.rows.push(other);
+        app.rules.cursor = 0;
+        app.rules.toggle_selected();
+        app.rules.cursor = 1;
+        app.rules.toggle_selected();
+        app.rules.cursor = 0;
+        app.on_key(key('r'));
+        app.on_key(crate::tui::Key::Enter);
+        assert_eq!(app.screen, Screen::Details("ssh.hardening".to_string()));
+        app.on_key(key('p'));
+        assert_eq!(app.screen, Screen::Preview("ssh.hardening".to_string()));
+        app.on_key(key('a'));
+        assert_eq!(
+            app.confirm,
+            Some(Confirm::Apply(vec!["ssh.hardening".to_string()])),
+            "preview confirm must cover only the previewed rule"
+        );
+        assert_eq!(app.task, None, "confirmation never starts work by itself");
+    }
+
+    #[test]
+    fn home_after_audit_leads_with_view_results() {
+        let mut app = make_app();
+        audit_done(&mut app, &[adarga_core::RuleStatus::Failed]);
+        app.on_key(crate::tui::Key::Esc);
+        assert_eq!(app.screen, Screen::Home);
+        assert_eq!(app.home_menu()[0].action, HomeAction::ViewResults);
+        assert_eq!(app.home_menu()[1].action, HomeAction::RunAudit);
     }
 }

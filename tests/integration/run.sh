@@ -63,12 +63,12 @@ if [[ "$AUDIT_CODE" != 1 ]]; then
     exit 1
 fi
 
-echo "--- audit text output is table-shaped, summary and next step present"
+echo "--- audit text output is summary-first, problems first, next step present"
 adarga audit > /tmp/audit.txt || [[ $? == 1 ]]
-grep -q 'RULE' /tmp/audit.txt
 grep -q 'Summary:' /tmp/audit.txt
-grep -q 'need attention' /tmp/audit.txt
+grep -q 'issues to review' /tmp/audit.txt
 grep -q 'Next step:' /tmp/audit.txt
+grep -q 'adarga rules show' /tmp/audit.txt
 
 echo "--- non-TTY stdout carries no ESC byte at all (audit, dry-run, report)"
 # Byte-level check: nothing may write ANSI or cursor-control sequences
