@@ -72,25 +72,38 @@ jobs:
             "$VERSION" \
             "${{ matrix.deb_arch }}"
       - name: Attach binary and .deb to the GitHub Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2.3.4
-        with:
-          tag_name: ${{ needs.resolve-tag.outputs.tag }}
-          files: |
-            adarga-${{ matrix.target }}
-            adarga_*_${{ matrix.deb_arch }}.deb
+        # Plain `gh release upload` against the release of the tag: the
+        # third-party release action inferred the tag from GITHUB_REF, which is
+        # a branch when the workflow is dispatched manually.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve-tag.outputs.tag }}
+        run: |
+          gh release upload "$RELEASE_TAG" "adarga-${{ matrix.target }}" adarga_*_${{ matrix.deb_arch }}.deb \
+            --repo "$GITHUB_REPOSITORY" --clobber
 
   release-assets:
     needs: [resolve-tag, build]
     runs-on: ubuntu-latest
     steps:
-      - name: Download all release assets and publish SHA256SUMS
+      - name: Check out install.sh
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: install.sh
+          sparse-checkout-cone-mode: false
+      - name: Download all release assets and publish SHA256SUMS and install.sh
         run: |
           TAG="${{ needs.resolve-tag.outputs.tag }}"
           mkdir sums
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir sums
           cd sums
           sha256sum adarga-* > SHA256SUMS
-          gh release upload "$TAG" SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+          cd ..
+          # The installer ships with the release so that servers run the
+          # installer of a published version, not a file from a branch.
+          cp install.sh sums/install.sh
+          cd sums
+          gh release upload "$TAG" SHA256SUMS install.sh --repo "$GITHUB_REPOSITORY" --clobber
         env:
           GH_TOKEN: ${{ github.token }}
 

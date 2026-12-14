@@ -15,6 +15,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Non-interactive behaviour is unchanged: flags, exit codes and `--format json` output keep their meaning.
 
+## [0.1.1](https://github.com/AtajoLab/adarga-cli/compare/v0.1.0...v0.1.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* **ci:** check out the Dockerfile in the container job ([38f0b4e](https://github.com/AtajoLab/adarga-cli/commit/38f0b4e9f705d5d830411c554953c7ab1fa00467))
+* **ci:** check out the Dockerfile in the container job and tag the image without the v prefix ([9665723](https://github.com/AtajoLab/adarga-cli/commit/96657239050f9951d939766f3d8f0520f0ccf4b9))
+* **ci:** release tags without the component prefix ([f04073f](https://github.com/AtajoLab/adarga-cli/commit/f04073fa147e2b66b3bf528106b42e7fab4224d0))
+* **ci:** release tags without the component prefix ([f435164](https://github.com/AtajoLab/adarga-cli/commit/f435164961ab1869c4df559436d6ada8f4784fd4))
+* **ci:** rename the downloaded binary to the name the Dockerfile copies ([7a36a37](https://github.com/AtajoLab/adarga-cli/commit/7a36a370b470f288f82bf53f3e2bdede4a36813c))
+* **ci:** rename the downloaded binary to the name the Dockerfile copies ([4e108d8](https://github.com/AtajoLab/adarga-cli/commit/4e108d8f6acd65dd5f5fa72903b31da369fbb7ff))
+
 ## 0.1.0 (2026-12-13)
 
 
