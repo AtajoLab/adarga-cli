@@ -354,12 +354,24 @@ fn audit_with_progress_bar(
     };
     let outcome =
         adarga_core::audit_with_progress(system, rules, profile, config, only, Some(&progress))?;
-    // Finding 11: finish_and_clear erases the spinner line completely;
-    // an extra explicit clear removes the stray bracket some terminals
-    // keep when the template changed mid-line.
-    bar.finish_and_clear();
-    eprint!("\r\x1b[2K\r");
+    // Finding 11: finish_and_clear erases the spinner line completely on
+    // a TTY. On a non-TTY stdout nothing may ever write escape sequences
+    // (the hidden bar draws nothing; the explicit clear must follow the
+    // same rule), so the clear runs only when the bar was visible.
+    // The clear decision is pure so tests can pin the no-ANSI-on-pipe
+    // rule: nothing is written when stdout is not a TTY.
+    if clear_progress_line(std::io::stdout().is_terminal()) {
+        bar.finish_and_clear();
+        eprint!("\r\x1b[2K\r");
+    }
     Ok(outcome)
+}
+
+/// Whether the spinner's erase-line sequence may be written: only on a
+/// TTY stdout. On a pipe nothing may emit ANSI or cursor control
+/// sequences, not even for clearing a progress line.
+fn clear_progress_line(is_tty: bool) -> bool {
+    is_tty
 }
 
 /// A quiet-until-ticked progress bar for audits.
@@ -1425,6 +1437,14 @@ type = "swap_report"
             "{items:?}"
         );
     }
+    #[test]
+    fn progress_clear_never_writes_to_a_non_tty() {
+        // The erase-line clear is gated on a TTY: piped stdout must get
+        // no ANSI or cursor control sequences at all.
+        assert!(!clear_progress_line(false));
+        assert!(clear_progress_line(true));
+    }
+
     #[test]
     fn error_hints_cover_the_common_failures() {
         let not_root = anyhow::Error::new(adarga_core::EngineError::NotRoot);

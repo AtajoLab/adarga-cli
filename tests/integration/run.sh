@@ -70,17 +70,24 @@ grep -q 'Summary:' /tmp/audit.txt
 grep -q 'need attention' /tmp/audit.txt
 grep -q 'Next step:' /tmp/audit.txt
 
-echo "--- audit non-TTY output carries no ANSI colour (plain when piped)"
-# Match a literal ESC followed by '[' (an ANSI escape sequence start).
-if grep -q $'\033'\\[ /tmp/audit.txt; then
-    echo "FAIL: piped audit output contains ANSI escapes"
+echo "--- non-TTY stdout carries no ESC byte at all (audit, dry-run, report)"
+# Byte-level check: nothing may write ANSI or cursor-control sequences
+# to a non-TTY stdout, not even an erase-line for the progress line.
+if grep -q $'\033' /tmp/audit.txt; then
+    echo "FAIL: piped audit output contains an ESC byte"
+    exit 1
+fi
+adarga apply --dry-run > /tmp/plan-esc.txt
+if grep -q $'\033' /tmp/plan-esc.txt; then
+    echo "FAIL: piped apply --dry-run output contains an ESC byte"
     exit 1
 fi
 
+
 echo "--- NO_COLOR is honoured on a TTY-less run"
 NO_COLOR=1 adarga audit > /tmp/audit-nocolor.txt || [[ $? == 1 ]]
-if grep -q $'\033'\\[ /tmp/audit-nocolor.txt; then
-    echo "FAIL: NO_COLOR audit output contains ANSI escapes"
+if grep -q $'\033' /tmp/audit-nocolor.txt; then
+    echo "FAIL: NO_COLOR audit output contains an ESC byte"
     exit 1
 fi
 
@@ -147,6 +154,11 @@ grep -q 'banner.legal' /tmp/report.json
 # A "content": null field is acceptable; actual content is not.
 if grep -Eq '"content": "[^"]' /tmp/report.json; then
     echo "FAIL: report json must not include backup file contents"
+    exit 1
+fi
+# Byte-level ESC check for the report output too (non-TTY stdout).
+if grep -q $'\033' /tmp/report.json; then
+    echo "FAIL: piped report output contains an ESC byte"
     exit 1
 fi
 
