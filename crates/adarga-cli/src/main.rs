@@ -3,6 +3,7 @@
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use adarga_core::{
     latest_run_dir, load_config_table, render_run, rollback, run_dir, selected_rule_ids, Profile,
@@ -329,7 +330,11 @@ fn audit_with_progress_bar(
     };
     let outcome =
         adarga_core::audit_with_progress(system, rules, profile, config, only, Some(&progress))?;
+    // Finding 11: finish_and_clear erases the spinner line completely;
+    // an extra explicit clear removes the stray bracket some terminals
+    // keep when the template changed mid-line.
     bar.finish_and_clear();
+    eprint!("\r\x1b[2K\r");
     Ok(outcome)
 }
 
@@ -339,9 +344,13 @@ fn audit_bar() -> indicatif::ProgressBar {
         let bar = indicatif::ProgressBar::new_spinner();
         bar.set_style(
             indicatif::ProgressStyle::default_spinner()
-                .template("[{elapsed}] {spinner} {msg}")
+                .template("{spinner} {msg}")
                 .expect("valid template"),
         );
+        // Finding 11: draw nothing until the first tick actually
+        // happens; a fast audit (common) finishes before any frame is
+        // painted and leaves no fragments on screen.
+        bar.enable_steady_tick(Duration::from_millis(500));
         bar
     } else {
         indicatif::ProgressBar::hidden()

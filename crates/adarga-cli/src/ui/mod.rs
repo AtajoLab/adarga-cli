@@ -305,19 +305,6 @@ impl RenderContext {
     }
 }
 
-/// Short standards-reference string for table cells: ENS and CIS codes
-/// only; the long CCN-STIC text belongs to `rules show` and the panel.
-pub fn refs_short(refs: &adarga_core::Refs) -> String {
-    let mut parts = Vec::new();
-    if !refs.ens.is_empty() {
-        parts.push(format!("ENS {}", refs.ens));
-    }
-    if !refs.cis.is_empty() {
-        parts.push(format!("CIS {}", refs.cis));
-    }
-    parts.join(" · ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,20 +349,6 @@ mod tests {
         let plain = Palette::plain();
         assert_eq!(plain.severity("high"), "high");
         assert_eq!(plain.severity("unknown"), "unknown");
-    }
-
-    #[test]
-    fn refs_short_combines_codes() {
-        let refs = adarga_core::Refs {
-            ens: "op.exp.8".to_string(),
-            cis: "sshd_disable_root_login".to_string(),
-            ccn_stic: "CCN-STIC 610-25 Anexo C.3.1".to_string(),
-        };
-        assert_eq!(
-            refs_short(&refs),
-            "ENS op.exp.8 · CIS sshd_disable_root_login"
-        );
-        assert_eq!(refs_short(&adarga_core::Refs::default()), "");
     }
 
     #[test]

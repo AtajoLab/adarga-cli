@@ -105,6 +105,67 @@ grep -q 'Dry-run plan (nothing was changed):' /tmp/plan.txt
 echo "--- rules list"
 adarga rules list | tail -3
 
+echo "--- apply --only (exit 0, journal created, rule applied)"
+adarga apply --only banner.legal > /tmp/apply-only.txt
+APPLY_ONLY_CODE=$?
+if [[ "$APPLY_ONLY_CODE" != 0 ]]; then
+    echo "FAIL: apply --only exited $APPLY_ONLY_CODE"
+    exit 1
+fi
+[[ -d /var/lib/adarga/runs ]] || { echo "FAIL: apply --only must record a run journal"; exit 1; }
+# The result table marks the applied rule FIXED and re-verified.
+grep -q 'banner.legal' /tmp/apply-only.txt
+grep -q 'FIXED' /tmp/apply-only.txt
+grep -q 'Run journal:' /tmp/apply-only.txt
+# Re-audit: the rule now passes (engine parity: apply results == audit).
+adarga audit --only banner.legal > /tmp/audit-after.txt || [[ $? == 1 ]]
+grep -q 'PASS' /tmp/audit-after.txt
+
+echo "--- verify (re-checks the applied rule, exit 0)"
+adarga verify > /tmp/verify.txt
+VERIFY_CODE=$?
+if [[ "$VERIFY_CODE" != 0 ]]; then
+    echo "FAIL: verify exited $VERIFY_CODE after a successful apply"
+    exit 1
+fi
+
+echo "--- report --format json (unchanged shape, no backup contents)"
+RUN_ID=$(ls /var/lib/adarga/runs | head -1)
+adarga report --run "$RUN_ID" --format json > /tmp/report.json
+REPORT_CODE=$?
+if [[ "$REPORT_CODE" != 0 ]]; then
+    echo "FAIL: report --format json exited $REPORT_CODE"
+    exit 1
+fi
+grep -q '^{' /tmp/report.json || { echo "FAIL: report json must be an object"; exit 1; }
+grep -q "\"run_id\": \"$RUN_ID\"" /tmp/report.json
+grep -q '"profile": "base"' /tmp/report.json
+grep -q '"dry_run": false' /tmp/report.json
+grep -q 'banner.legal' /tmp/report.json
+# Sanitisation parity: backup contents are sanitised out of the report
+# (the manifest stores them for rollback; the evidence report must not).
+# A "content": null field is acceptable; actual content is not.
+if grep -Eq '"content": "[^"]' /tmp/report.json; then
+    echo "FAIL: report json must not include backup file contents"
+    exit 1
+fi
+
+echo "--- apply --yes (exit 0 or 1; some container rules cannot be remediated)"
+set +e
+adarga apply --yes > /tmp/apply-yes.txt
+YES_CODE=$?
+set -e
+if [[ "$YES_CODE" != 0 && "$YES_CODE" != 1 ]]; then
+    echo "FAIL: apply --yes exited $YES_CODE (expected 0 or 1)"
+    exit 1
+fi
+# The run is journalled either way.
+if [[ -z "$(ls /var/lib/adarga/runs | tail -1)" ]]; then
+    echo "FAIL: apply --yes must record a run journal"
+    exit 1
+fi
+grep -q 'Summary:' /tmp/apply-yes.txt
+
 echo "INTEGRATION OK"
 EOF
 

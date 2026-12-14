@@ -106,23 +106,28 @@ fn status_text(status: RuleStatus) -> &'static str {
 }
 
 /// Key hints shown in the footer, per screen and mode.
-fn footer(app: &App) -> String {
+fn footer(app: &App, unicode: bool) -> String {
+    let (updown, sep) = if unicode {
+        ("↑/↓", "·")
+    } else {
+        ("Up/Down", "|")
+    };
     if app.input_mode == InputMode::Filtering {
-        return "type to filter · enter: done · esc: clear".to_string();
+        return format!("type to filter {sep} enter: done {sep} esc: clear");
     }
     match &app.screen {
-        Screen::Overview => {
-            "↑/↓: move · a: audit · r: rules · u: runs · ?: help · q: quit".to_string()
-        }
-        Screen::Rules => {
-            "↑/↓: move · /: filter · tab: category · space: select · enter: details · a: apply · ?: help · q: quit".to_string()
-        }
-        Screen::Details(_) => {
-            "↑/↓: move · enter/esc: back · ?: help · q: quit".to_string()
-        }
-        Screen::Runs => {
-            "↑/↓: move · enter: rollback · esc: back · ?: help · q: quit".to_string()
-        }
+        Screen::Overview => format!(
+            "{updown}: move {sep} a: audit {sep} r: rules {sep} u: runs {sep} ?: help {sep} q: quit"
+        ),
+        Screen::Rules => format!(
+            "{updown}: move {sep} /: filter {sep} tab: category {sep} space: select {sep} enter: details {sep} a: apply {sep} ?: help {sep} q: quit"
+        ),
+        Screen::Details(_) => format!(
+            "{updown}: move {sep} enter/esc: back {sep} ?: help {sep} q: quit"
+        ),
+        Screen::Runs => format!(
+            "{updown}: move {sep} enter: rollback {sep} esc: back {sep} ?: help {sep} q: quit"
+        ),
     }
 }
 
@@ -135,12 +140,13 @@ fn header_line(app: &App, style: &PanelStyle) -> Line<'static> {
         .find(|(label, _)| label == "Operating system")
         .map(|(_, value)| value.clone())
         .unwrap_or_else(|| "unknown host".to_string());
+    let dot = if style.unicode { "·" } else { "|" };
     Line::from(vec![
         Span::styled("adarga", style.accent()),
         Span::raw(format!(" v{} ", env!("CARGO_PKG_VERSION"))),
-        Span::styled("·", style.dim()),
+        Span::styled(dot, style.dim()),
         Span::raw(format!(" {os} ")),
-        Span::styled("·", style.dim()),
+        Span::styled(dot, style.dim()),
         Span::raw(format!(" profile `{}`", app.profile)),
     ])
 }
@@ -242,7 +248,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, style: &PanelStyle) {
     let [hints_area, status_area] =
         Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(footer_area);
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(footer(app), style.dim()))),
+        Paragraph::new(Line::from(Span::styled(
+            footer(app, style.unicode),
+            style.dim(),
+        ))),
         hints_area,
     );
     frame.render_widget(
@@ -603,10 +612,17 @@ fn draw_run_detail(frame: &mut Frame, area: Rect, run: &RunSummary, style: &Pane
         ]),
         Row::new([
             Span::raw("Results"),
-            Span::raw(format!(
-                "{} pass · {} fixed · {} fail · {} skipped",
-                counts.pass, counts.fixed, counts.failed, counts.skipped
-            )),
+            Span::raw(if style.unicode {
+                format!(
+                    "{} pass · {} fixed · {} fail · {} skipped",
+                    counts.pass, counts.fixed, counts.failed, counts.skipped
+                )
+            } else {
+                format!(
+                    "{} pass | {} fixed | {} fail | {} skipped",
+                    counts.pass, counts.fixed, counts.failed, counts.skipped
+                )
+            }),
         ]),
         Row::new([
             Span::raw("Rules"),
