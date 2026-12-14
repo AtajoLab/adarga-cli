@@ -1,0 +1,28 @@
+adarga  … / ssh.hardening / Preview                                                   profile `base`
+  Preview — ssh.hardening
+
+  Scope
+  • write /etc/ssh/sshd_config.d/00-hardening.conf (mode 0600)
+
+  Risks
+  requires root: yes
+  safe in container: no
+  rollback: rollback supported
+
+  This preview is a static description of the rule's actions; it is not a simulation.
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+↑↓ Scroll  a Apply  Esc Back  ? Help
+ready

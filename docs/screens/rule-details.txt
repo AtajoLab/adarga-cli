@@ -1,28 +1,28 @@
-adarga v0.1.0 · Ubuntu 24.04 LTS · profile `base`
-╭ adarga ─────────╮╭ Rule details ─────────────────────────────────────────────────────────────────╮
-│  Overview  [1]  ││Rule          ssh.hardening                                                    │
-│› Rules  [2]     ││Title         OpenSSH server hardening drop-in                                 │
-│  Runs  [3]      ││Severity      high                                                             │
-│                 ││Last result   FAIL (sshd_config.d drop-in missing)                             │
-│                 ││Remediation   available                                                        │
-│                 ││References    ENS op.acc.6 · CIS sshd_disable_root_login                       │
-│                 ││                                                                               │
-│                 ││                                                                               │
-│                 ││                                                                               │
-│                 ││                                                                               │
-│                 ││                                                                               │
-│                 ││                                                                               │
-│                 ││                                                                               │
-│                 │╰───────────────────────────────────────────────────────────────────────────────╯
-│                 │╭ Description ──────────────────────────────────────────────────────────────────╮
-│                 ││Restricts the SSH server configuration.                                        │
-│                 ││                                                                               │
-│                 ││                                                                               │
-│                 ││                                                                               │
-│                 ││                                                                               │
-│                 ││                                                                               │
-│                 ││                                                                               │
-│                 ││                                                                               │
-╰─────────────────╯╰───────────────────────────────────────────────────────────────────────────────╯
-↑/↓: move · enter/esc: back · ?: help · q: quit
-press `a` to run an audit, `?` for help
+adarga  Home / Rules / ssh.hardening                                                  profile `base`
+  OpenSSH server hardening drop-in
+  ssh.hardening
+  severity high
+  result FAIL — issue found
+
+  Finding
+  sshd_config.d drop-in missing
+
+  Planned change
+  (static description of the rule's actions)
+  • write /etc/ssh/sshd_config.d/00-hardening.conf (mode 0600)
+
+  References
+  ENS op.acc.6 · CIS sshd_disable_root_login
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+↑↓ Scroll  p Preview  a Apply  Esc Back  ? Help
+ready

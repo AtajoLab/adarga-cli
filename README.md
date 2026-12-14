@@ -199,9 +199,10 @@ formatting:
 - **Symbols** — `✔` pass/success, `✖` fail, `!` warning, `›` next step,
   `·` separator. They fall back to ASCII (`+`, `x`, `!`, `>`, `|`) when
   the locale is not UTF-8.
-- **Summary + next step** — every command ends with a summary line
-  (e.g. `✖ 9 of 16 rules need attention · ✖ 9 fail · ✔ 2 pass · ! 5 skipped`)
-  and the exact next command to run.
+- **Summary first** — `adarga audit` leads with the summary (`Partial
+  audit · 1 of 16 checked`, `N issues to review`, or `No rules checked`),
+  then one concise line per rule with problems (fail/error) before
+  correct rules, and a single next step that inspects the first problem.
 - **Progress** — audits and applies show a live progress line while the
   engine runs (`Checking ssh.hardening`, `ssh.hardening (applying)`), only
   on a TTY; piped output stays clean.
@@ -213,43 +214,75 @@ formatting:
 
 ### The panel (adarga / adarga tui)
 
-Screens: **Overview** (host summary, rules by result, last run), **Rules**
-(scrollable list with severity and references, text filter, category
-filter, right-hand detail pane), **Rule details** (description, last
-result, references ENS/CIS/CCN-STIC), **Runs** (recorded runs, rollback a
-run after confirmation), plus an apply flow with live per-rule progress
-and a gauge, empty states, and a help overlay. The layout adapts: rounded
-borders on UTF-8 terminals, plain borders otherwise, and a minimum-size
-message instead of a broken layout below 60x20. The terminal is always
-restored on exit, panic and Ctrl-C.
+A one-line header (`adarga` bold, a short breadcrumb, the real profile
+right-aligned), a 2-cell margin, and a fixed contextual key footer — no
+sidebar and no persistent tabs. Navigation is by depth: **Home** →
+**Results / Rules / Runs / System details** → **Details** → **Preview**;
+Escape steps back one level and always preserves selection, cursor and
+filters. Cyan marks the focus and the primary key, `>` + bold marks the
+selected item, red is fail/error, amber warning/skip, green pass.
+
+- **Home** — a concise system line, the primary action `Run audit`
+  (read-only, never changes anything), and the actions `Browse rules`,
+  `Run history` and `System details`. Enter from Home runs the audit
+  without confirmation; after an audit, `View results` becomes the first
+  action with the summary underneath.
+- **Results** — shown automatically when the audit finishes, no extra key.
+  Headline (`N issues to review`, `Partial audit · X of Y checked`, or
+  `No rules checked`), separate counts, and one line per rule (status,
+  severity, title). From 110 columns the focused rule's detail is shown
+  on the right behind a single vertical separator; below that width,
+  Enter opens the detail.
+- **Details** — title, id, severity and result, then `Finding` (the real
+  evidence or “not checked yet”), `Planned change` (the real action and
+  scope) and `References`, all word-wrapped with a scroll indicator.
+  `p` opens the Preview.
+- **Preview** — exact scope, known risks (requires root, container safety,
+  rollback) and the possible changes; it says plainly that it is a
+  description, not a simulation.
+- **Runs** — recorded runs with their date, result and a confirmed
+  rollback.
+
+Applying is never triggered by Enter: it always goes through a summary and
+an independent explicit confirmation whose default is to cancel (`No`), and
+Esc cancels before anything starts. The confirmation never promises a generic
+rollback: it reads the rule metadata of the real selection and visibly warns
+when a rule requires manual rollback (including mixed selections), with
+conservative wording when the metadata is unknown. The engine runs on a
+background thread; quitting during a run asks for confirmation and always
+waits for the worker. The terminal is always restored on exit, panic and
+Ctrl-C.
 
 Keys:
 
 | Key | Action |
 | --- | --- |
-| `1` / `2` / `3` | jump to Overview / Rules / Runs |
-| `↑` `↓` or `j` `k` | move |
-| `a` | audit (Overview) / apply the selection (Rules) |
-| `/` | filter rules by text (`enter` accepts, `esc` clears) |
-| `tab` | cycle the category filter |
-| `space` | select a rule for apply |
-| `enter` | open details / confirm a dialog |
+| `↑` `↓` or `j` `k` | move / scroll |
+| `Enter` | select (Home) / open details (Results, Rules) / confirm |
+| `Tab` | cycle the filter (category on Rules, Issues/All on Results) |
+| `Space` | select a rule for apply |
+| `/` | filter rules by text |
+| `a` | run audit (Home) / apply the selection (confirmed) |
+| `p` | preview a rule (Details) |
+| `Esc` | back one level |
+| `q` | quit (Home) |
 | `?` | help overlay |
-| `q` or `esc` | go back, then quit |
 
 Text renderings of the main screens are committed under
 [`docs/screens/`](docs/screens/) (regenerate with
-`ADARGA_CAPTURE_SCREENS=1 cargo test -p adarga-cli`); for example the
-Rules screen:
+`ADARGA_CAPTURE_SCREENS=1 cargo test -p adarga-cli`), and the real
+pseudoterminal flow at 80x24 and 120x36 is covered by
+[`tests/pty_smoke.sh`](tests/pty_smoke.sh). For example the Results screen
+(fixture):
 
 ```text
-adarga v0.1.0 · Ubuntu 24.04 LTS · profile `base`
-╭ adarga ─────────╮╭ Rules (2) — 0 selected ────────────────────╮╭ Focused rule ──────────────────╮
-│› Overview  [1]  ││category: all (tab to cycle)                ││Rule        ssh.hardening       │
-│  Rules  [2]     │╰────────────────────────────────────────────╯│Title       OpenSSH server harde│
-│  Runs  [3]      │╭────────────────────────────────────────────╮│Severity    high                │
-│                 ││› [ ] FAIL high  ssh.hardening — OpenSSH     ││Last result FAIL (sshd_config.d │
-│                 ││  [ ] SKIP low   banner.legal — Legal banner ││Remediation available           │
+adarga  Home / Audit
+  1 issue to review
+  1 fail · 1 skipped · 1 of 2 checked
+  filter: All (Tab)
+  > FAIL   high   OpenSSH server hardening drop-in
+    SKIP   low    Legal warning banner
+  ssh.hardening  1/2
 ```
 
 ## Safety model

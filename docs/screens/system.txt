@@ -1,0 +1,28 @@
+adarga  Home / System                                                                 profile `base`
+  System details
+  Ubuntu 24.04 LTS · Unprivileged
+
+  Operating system: Ubuntu 24.04 LTS
+  Running as root: no
+  Tools present: 7 of 10
+  Last run: 20260101T0000 (active)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+↑↓ Scroll  Esc Back  ? Help
+ready
