@@ -102,7 +102,16 @@ Updating a binary in a system location such as `/usr/local/bin` requires
 root: run `sudo adarga update`. `--check` exits `0` when up to date,
 `10` when a newer version exists and `1` on error; `--format json` prints
 `{"current": "...", "latest": "...", "update_available": true}` and
-`--version <tag>` installs a specific release instead of the latest.
+`--version <tag>` installs a specific release instead of the latest
+(which may be an older version: a deliberate downgrade). `--undo` swaps
+the current binary with `adarga.prev`, so running it twice toggles back
+and forth.
+
+Integrity note: the update trusts the GitHub release origin only. The
+binary and its `SHA256SUMS` come from the same release over HTTPS to
+`github.com`/`api.github.com`, and no signatures are verified, so a
+compromised release could serve a matching malicious pair — the trust
+anchor is this repository's GitHub origin.
 
 `update` needs network access; every call has a 10 second timeout, so an
 offline server gets one clear error line and exit code `1` — never a
