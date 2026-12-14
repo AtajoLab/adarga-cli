@@ -27,6 +27,8 @@ pub enum Key {
     Esc,
     Backspace,
     Tab,
+    /// Ctrl-C: quit (with confirmation while the engine is busy).
+    CtrlC,
 }
 
 /// Everything the engine thread needs to run a task. Cheap to clone:
@@ -123,16 +125,25 @@ pub fn spawn_engine_task(
 fn map_key(event: crossterm::event::Event) -> Option<Key> {
     use crossterm::event::{Event, KeyCode, KeyEventKind};
     match event {
-        Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
-            KeyCode::Char(ch) => Some(Key::Char(ch)),
-            KeyCode::Up => Some(Key::Up),
-            KeyCode::Down => Some(Key::Down),
-            KeyCode::Enter => Some(Key::Enter),
-            KeyCode::Esc => Some(Key::Esc),
-            KeyCode::Backspace => Some(Key::Backspace),
-            KeyCode::Tab => Some(Key::Tab),
-            _ => None,
-        },
+        Event::Key(key) if key.kind == KeyEventKind::Press => {
+            if key.code == KeyCode::Char('c')
+                && key
+                    .modifiers
+                    .contains(crossterm::event::KeyModifiers::CONTROL)
+            {
+                return Some(Key::CtrlC);
+            }
+            match key.code {
+                KeyCode::Char(ch) => Some(Key::Char(ch)),
+                KeyCode::Up => Some(Key::Up),
+                KeyCode::Down => Some(Key::Down),
+                KeyCode::Enter => Some(Key::Enter),
+                KeyCode::Esc => Some(Key::Esc),
+                KeyCode::Backspace => Some(Key::Backspace),
+                KeyCode::Tab => Some(Key::Tab),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -170,16 +181,37 @@ fn collect_initial_state(
 /// Entry point: set the terminal up, run the panel loop, always restore.
 /// `ratatui::run` installs a panic hook that restores the terminal
 /// before panicking, and Ctrl-C is mapped to quit below.
+///
+/// Restoration failures are contained (finding 2): if ratatui's restore
+/// cannot fully recover (for example raw-mode disable fails), the panel
+/// still explicitly leaves the alternate screen and disables raw mode
+/// itself, so the shell prompt is never left inside the panel buffer.
 pub fn run(ctx: EngineContext, profile_name: String) -> Result<()> {
     let (overview, rules, runs) = collect_initial_state(&ctx)?;
     let mut app = App::new(overview, rules, runs, profile_name);
+    let result = run_panel(&mut app, &ctx);
+    restore_terminal_best_effort();
+    result
+}
 
+/// Best-effort terminal restore: try ratatui's restore, and if any part
+/// of it failed, fall back to the raw crossterm sequence so the
+/// alternate screen is left regardless (finding 2).
+fn restore_terminal_best_effort() {
+    ratatui::restore();
+    // Idempotent belt-and-braces pass: leave the alternate screen and
+    // disable raw mode even when the restore above reported an error.
+    let _ = crossterm::terminal::disable_raw_mode();
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::terminal::LeaveAlternateScreen);
+}
+
+fn run_panel(app: &mut App, ctx: &EngineContext) -> Result<()> {
     let (tx, rx) = mpsc::channel::<EngineMsg>();
     let panel_style = render::PanelStyle::detect();
-    let mut task_running = false;
+    let mut worker: Option<std::thread::JoinHandle<()>> = None;
     ratatui::run(|terminal| -> Result<()> {
         loop {
-            terminal.draw(|frame| render::draw(frame, &mut app, &panel_style))?;
+            terminal.draw(|frame| render::draw(frame, app, &panel_style))?;
             // Poll input with a short timeout so engine messages drain
             // promptly even without key presses.
             if crossterm::event::poll(Duration::from_millis(100))? {
@@ -187,11 +219,13 @@ pub fn run(ctx: EngineContext, profile_name: String) -> Result<()> {
                     app.on_key(key);
                 }
             }
-            // Launch a queued task (set by the confirmation flow).
-            if app.task.is_some() && !task_running {
+            // Launch a queued task (set by the confirmation flow). The
+            // join handle is kept so quit can wait for the worker
+            // instead of letting process exit kill an apply mid-flight
+            // (finding 7).
+            if app.task.is_some() && worker.is_none() {
                 if let Some(task) = app.task.clone() {
-                    spawn_engine_task(task, ctx.clone(), tx.clone());
-                    task_running = true;
+                    worker = Some(spawn_engine_task(task, ctx.clone(), tx.clone()));
                 }
             }
             // Drain engine messages.
@@ -199,14 +233,32 @@ pub fn run(ctx: EngineContext, profile_name: String) -> Result<()> {
                 let refresh_runs = matches!(msg, EngineMsg::ApplyDone(_))
                     || matches!(msg, EngineMsg::RollbackDone(_));
                 app.on_engine_msg(msg);
-                if app.task.is_none() {
-                    task_running = false;
-                }
                 if refresh_runs {
-                    refresh_runs_after_run(&mut app, &ctx);
+                    refresh_runs_after_run(app, ctx);
+                }
+            }
+            // Reap a finished worker: a panic is surfaced and the panel
+            // returns to idle instead of being busy forever.
+            if let Some(handle) = worker.take() {
+                if handle.is_finished() {
+                    match handle.join() {
+                        Ok(()) => {}
+                        Err(_) => {
+                            app.on_worker_panic();
+                        }
+                    }
+                    worker = None;
+                } else {
+                    worker = Some(handle);
                 }
             }
             if app.should_quit {
+                // The app refuses to set this while busy; if it is set
+                // anyway (idle path), wait for a still-joining worker so
+                // a racing apply finishes and registers its manifest.
+                if let Some(handle) = worker.take() {
+                    let _ = handle.join();
+                }
                 return Ok(());
             }
         }

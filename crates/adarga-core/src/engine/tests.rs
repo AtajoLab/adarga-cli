@@ -1406,3 +1406,29 @@ fn apply_with_progress_reports_compliant_rule_without_act_phase() {
         }
     );
 }
+
+#[test]
+fn progress_callback_panics_do_not_abort_the_run() {
+    // A panicking UI callback must never leave applied changes without a
+    // journal: the engine contains the unwind and keeps processing.
+    let system = MockSystem::new();
+    system.add_file_mode("/etc/issue", "Welcome to the server.\n", 0o644);
+    let rules = vec![banner_rule()];
+
+    let outcome = apply_with_progress(
+        &system,
+        &rules,
+        &base_profile(),
+        &empty_config(),
+        &opts(None, false),
+        Some(&|_event| panic!("UI layer exploded")),
+    )
+    .unwrap();
+
+    // The run completed and was journalled despite the panicking callback.
+    assert_eq!(outcome.records[0].status, RuleStatus::Fixed);
+    let run_id = outcome.run_id.expect("run journalled");
+    let run_dir = journal::run_dir(STATE_ROOT, &run_id);
+    let record = journal::load_manifest(&system, &run_dir).unwrap();
+    assert_eq!(record.rules[0].status, RuleStatus::Fixed);
+}

@@ -107,6 +107,32 @@ impl Symbols {
 pub mod records;
 pub mod views;
 
+/// Strip ASCII control characters (0x00-0x1F and 0x7F, including ESC,
+/// newline and tab) from host-derived strings before they are printed or
+/// rendered. Rule titles, messages, doctor values and run metadata come
+/// from the system; a hostile or accidental control sequence must never
+/// reach the terminal, in plain output or in the panel (finding 6).
+/// Returns the text with control characters removed; characters that
+/// only affect spacing collapse to a space.
+pub fn sanitize(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\u{7F}' => {}
+            c if (c as u32) < 0x20 => {
+                if c == '\t' {
+                    out.push(' ');
+                }
+                // Other control characters (including ESC and \n) are
+                // dropped entirely; multi-line host text is joined into
+                // one line by callers that need line breaks explicitly.
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Honours <https://no-color.org/>: any non-empty `NO_COLOR` disables
 /// colour.
 pub fn no_color_requested() -> bool {
@@ -350,6 +376,18 @@ mod tests {
             "ENS op.exp.8 · CIS sshd_disable_root_login"
         );
         assert_eq!(refs_short(&adarga_core::Refs::default()), "");
+    }
+
+    #[test]
+    fn sanitize_strips_control_characters_and_esc() {
+        assert_eq!(sanitize("plain title"), "plain title");
+        assert_eq!(sanitize("bad\x1b[31mred"), "bad[31mred");
+        assert_eq!(sanitize("line1\nline2"), "line1line2");
+        assert_eq!(sanitize("col\ttab"), "col tab");
+        assert_eq!(sanitize("del\u{7f}x"), "delx");
+        assert_eq!(sanitize("\u{1}\u{2}"), "");
+        // UTF-8 content survives untouched.
+        assert_eq!(sanitize("✔ título — ✖"), "✔ título — ✖");
     }
 
     #[test]

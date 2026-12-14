@@ -56,10 +56,10 @@ pub fn record_table(records: &[RuleRecord], ctx: &RenderContext) -> String {
             .fg(status_cell_color(record.status))
             .set_alignment(comfy_table::CellAlignment::Center);
         table.add_row([
-            Cell::new(&record.id),
+            Cell::new(super::sanitize(&record.id)),
             status,
-            Cell::new(&record.title),
-            Cell::new(refs_short(&record.refs)),
+            Cell::new(super::sanitize(&record.title)),
+            Cell::new(super::sanitize(&refs_short(&record.refs))),
         ]);
     }
     table.trim_fmt()

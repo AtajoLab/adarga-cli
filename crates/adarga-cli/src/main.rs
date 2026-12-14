@@ -299,7 +299,12 @@ fn checklist_items(records: &[&adarga_core::RuleRecord], palette: &ui::Palette) 
             if !record.refs.ens.is_empty() {
                 meta.push(format!("ENS {}", record.refs.ens));
             }
-            format!("{} — {} [{}]", record.id, record.title, meta.join(" · "))
+            format!(
+                "{} — {} [{}]",
+                ui::sanitize(&record.id),
+                ui::sanitize(&record.title),
+                ui::sanitize(&meta.join(" · "))
+            )
         })
         .collect()
 }
@@ -402,14 +407,20 @@ fn detail_lines(records: &[adarga_core::RuleRecord], ctx: &ui::RenderContext) ->
             continue;
         }
         let mut lines: Vec<String> = Vec::new();
-        lines.extend(record.message.lines().map(|l| l.to_string()));
+        lines.extend(
+            record
+                .message
+                .lines()
+                .map(|l| ui::sanitize(l).trim().to_string())
+                .filter(|l| !l.is_empty()),
+        );
         lines.extend(record.warnings.iter().map(|w| format!("warning: {w}")));
         if lines.is_empty() {
             continue;
         }
         out.push_str(&format!(
             "  {} [{}]\n",
-            p.dim(&record.id),
+            p.dim(ui::sanitize(&record.id)),
             p.status(record.status)
         ));
         for line in lines {
@@ -442,7 +453,11 @@ fn select_rules_to_apply(
         eprintln!("No TTY available for the rule checklist. Nothing was applied.");
         eprintln!("Non-compliant rules:");
         for record in &non_compliant {
-            eprintln!("  {} — {}", record.id, record.title);
+            eprintln!(
+                "  {} — {}",
+                ui::sanitize(&record.id),
+                ui::sanitize(&record.title)
+            );
         }
         eprintln!(
             "Pass `--only <rule-id>` (repeatable) to apply specific rules, or `--yes` to apply every non-compliant rule."
@@ -470,7 +485,11 @@ fn select_rules_to_apply(
             .iter()
             .find(|r| r.id == *id)
             .expect("selected id comes from the checklist");
-        println!("  {} — {}", record.id, record.title);
+        println!(
+            "  {} — {}",
+            ui::sanitize(&record.id),
+            ui::sanitize(&record.title)
+        );
     }
     let confirm = dialoguer::Confirm::new()
         .with_prompt(format!(
@@ -575,17 +594,16 @@ fn run(cli: &Cli) -> Result<i32> {
         Some(command) => command,
         None => {
             // `adarga` with no arguments opens the panel (S3); without a
-            // TTY fall back to the help text with a hint.
+            // TTY print the normal help and exit 0 (finding 4).
             if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-                let (app, profile) = load_tui_context(None, None)?;
+                let (app, profile) = load_tui_context(None, None, &cli.state_root)?;
                 tui::run(app, profile).map_err(anyhow::Error::msg)?;
                 return Ok(EXIT_OK);
             }
             let mut cmd = Cli::command();
             cmd.print_help()
                 .context("printing help after no-tty fallback")?;
-            eprintln!("\nNo terminal available for the panel; use `adarga audit` and friends for scriptable output.");
-            return Ok(EXIT_INTERNAL);
+            return Ok(EXIT_OK);
         }
     };
     match command {
@@ -879,17 +897,20 @@ fn run(cli: &Cli) -> Result<i32> {
             Ok(EXIT_OK)
         }
         Commands::Tui => {
-            let (app, profile) = load_tui_context(None, None)?;
+            let (app, profile) = load_tui_context(None, None, &cli.state_root)?;
             tui::run(app, profile).map_err(anyhow::Error::msg)?;
             Ok(EXIT_OK)
         }
     }
 }
 
-/// Load the workspace and build the panel's engine context.
+/// Load the workspace and build the panel's engine context. The global
+/// `--state-root` is passed through so journals and rollback use the
+/// same root as the plain commands (finding 3).
 fn load_tui_context(
     rules_dir: Option<&Path>,
     config: Option<&Path>,
+    state_root: &str,
 ) -> Result<(tui::EngineContext, String)> {
     let workspace = load_workspace(rules_dir, config)?;
     let resolved = resolve_profile(&workspace, "base")?;
@@ -898,7 +919,7 @@ fn load_tui_context(
         workspace.rules,
         resolved,
         workspace.config,
-        DEFAULT_STATE_ROOT.to_string(),
+        state_root.to_string(),
     );
     Ok((ctx, profile))
 }

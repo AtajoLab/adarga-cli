@@ -98,17 +98,20 @@ fn next_step_hint(is_root: bool, p: &super::Palette) -> String {
 }
 
 fn kv_line(label: &str, value: &str, p: &super::Palette) -> String {
+    // Host-derived text: control sequences are stripped before padding.
+    let label = super::sanitize(label);
+    let value = super::sanitize(value);
     let label = if label.chars().count() >= LABEL_WIDTH {
-        label.to_string()
+        label
     } else {
         format!("{label:<LABEL_WIDTH$}")
     };
     let value = if value.starts_with("present") {
-        p.good(value)
+        p.good(&value)
     } else if value.starts_with("absent") {
-        p.warn(value)
+        p.warn(&value)
     } else {
-        value.to_string()
+        value
     };
     format!("  {label}  {value}\n")
 }

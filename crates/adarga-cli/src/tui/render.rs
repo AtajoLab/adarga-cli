@@ -14,6 +14,7 @@ use adarga_core::RuleStatus;
 
 use crate::tui::app::{App, Confirm, InputMode, Screen};
 use crate::tui::model::{RuleRow, RunSummary};
+use crate::ui::sanitize;
 
 /// Minimum usable panel size; smaller terminals get a message instead of
 /// a broken layout (S13).
@@ -358,7 +359,11 @@ fn rule_row_line(row: &RuleRow, selected: bool, style: &PanelStyle) -> Line<'sta
         format!("{:<6}", row.severity),
         severity_style(&row.severity, style),
     ));
-    spans.push(Span::raw(format!("{} — {}", row.id, row.title)));
+    spans.push(Span::raw(format!(
+        "{} — {}",
+        sanitize(&row.id),
+        sanitize(&row.title)
+    )));
     Line::from(spans)
 }
 
@@ -451,12 +456,12 @@ fn draw_rules(frame: &mut Frame, app: &mut App, area: Rect, style: &PanelStyle) 
 
 fn draw_rule_detail(frame: &mut Frame, area: Rect, row: &RuleRow, style: &PanelStyle, title: &str) {
     let status = match row.status {
-        Some(status) => format!("{} ({})", status_text(status), row.message),
+        Some(status) => format!("{} ({})", status_text(status), sanitize(&row.message)),
         None => "not audited yet".to_string(),
     };
     let rows = vec![
-        Row::new([Span::raw("Rule"), Span::raw(row.id.clone())]),
-        Row::new([Span::raw("Title"), Span::raw(row.title.clone())]),
+        Row::new([Span::raw("Rule"), Span::raw(sanitize(&row.id))]),
+        Row::new([Span::raw("Title"), Span::raw(sanitize(&row.title))]),
         Row::new([
             Span::raw("Severity"),
             Span::styled(row.severity.clone(), severity_style(&row.severity, style)),
@@ -541,7 +546,7 @@ fn draw_runs(frame: &mut Frame, app: &mut App, area: Rect, style: &PanelStyle) {
         .iter()
         .map(|run| {
             Row::new([
-                Cell::from(run.run_id.as_str()),
+                Cell::from(sanitize(&run.run_id)),
                 Cell::from(if run.dry_run { "dry run" } else { "applied" }),
                 Cell::from(if run.rolled_back {
                     "rolled back"
@@ -581,8 +586,8 @@ fn draw_runs(frame: &mut Frame, app: &mut App, area: Rect, style: &PanelStyle) {
 fn draw_run_detail(frame: &mut Frame, area: Rect, run: &RunSummary, style: &PanelStyle) {
     let counts = &run.counts;
     let rows = vec![
-        Row::new([Span::raw("Run"), Span::raw(run.run_id.clone())]),
-        Row::new([Span::raw("Started"), Span::raw(run.started_at.clone())]),
+        Row::new([Span::raw("Run"), Span::raw(sanitize(&run.run_id))]),
+        Row::new([Span::raw("Started"), Span::raw(sanitize(&run.started_at))]),
         Row::new([Span::raw("Profile"), Span::raw(run.profile.clone())]),
         Row::new([
             Span::raw("Kind"),
@@ -605,7 +610,7 @@ fn draw_run_detail(frame: &mut Frame, area: Rect, run: &RunSummary, style: &Pane
         ]),
         Row::new([
             Span::raw("Rules"),
-            Span::raw(run.applied_rule_ids.join(", ")),
+            Span::raw(sanitize(&run.applied_rule_ids.join(", "))),
         ]),
     ];
     let detail = Table::new(rows, [Constraint::Length(9), Constraint::Min(20)]).block(
@@ -640,7 +645,7 @@ fn draw_progress_overlay(frame: &mut Frame, app: &App, area: Rect, style: &Panel
                 Some(status) => Cell::from(status_text(status)).style(status_style(status, style)),
                 None => Cell::from(format!("{}…", entry.phase.label())).style(style.accent()),
             };
-            Row::new([Cell::from(entry.rule_id.as_str()), state])
+            Row::new([Cell::from(sanitize(&entry.rule_id)), state])
         })
         .collect();
     let table = Table::new(
@@ -682,6 +687,11 @@ fn draw_progress_overlay(frame: &mut Frame, app: &App, area: Rect, style: &Panel
 
 fn draw_confirm(frame: &mut Frame, area: Rect, confirm: &Confirm, style: &PanelStyle) {
     let (text, title) = match confirm {
+        Confirm::Quit => (
+            "The engine is running. Quit now?\n\nIf rules are still being applied,\nfinishing is safer; quitting waits\nfor the worker before the panel exits."
+                .to_string(),
+            " Confirm quit ",
+        ),
         Confirm::Apply(ids) => (
             format!(
                 "Apply {} rule(s)?\n\n{}\n\nThe engine plans, acts and verifies each rule;\nrollback is available from the Runs screen.",

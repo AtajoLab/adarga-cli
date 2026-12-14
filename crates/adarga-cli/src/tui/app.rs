@@ -40,6 +40,8 @@ pub enum EngineMsg {
 pub enum Confirm {
     Apply(Vec<String>),
     Rollback(String),
+    /// Quit confirmation while the engine is busy (Ctrl-C path).
+    Quit,
 }
 
 /// Whether the text filter is receiving input.
@@ -129,6 +131,16 @@ impl App {
         }
     }
 
+    /// A worker thread panicked: surface the error and return the panel
+    /// to idle instead of staying busy forever (finding 7).
+    pub fn on_worker_panic(&mut self) {
+        self.task = None;
+        self.engine_error = Some(
+            "the panel worker crashed; the run may still have completed — check `adarga verify` or the Runs screen".to_string(),
+        );
+        self.status = "worker crashed; panel reset to idle".to_string();
+    }
+
     /// Handle one key press. Returns nothing; state changes only.
     pub fn on_key(&mut self, key: crate::tui::Key) {
         if self.input_mode == InputMode::Filtering {
@@ -142,12 +154,26 @@ impl App {
         }
         if let Some(confirm) = self.confirm.clone() {
             match key {
+                crate::tui::Key::CtrlC => {
+                    // Double Ctrl-C is the confirm: on the Quit dialog it
+                    // confirms quitting (standard convention); on task
+                    // dialogs it cancels the dialog safely.
+                    self.confirm = None;
+                    match confirm {
+                        Confirm::Quit => self.should_quit = true,
+                        _ => self.status = "cancelled; nothing was changed".to_string(),
+                    }
+                }
                 crate::tui::Key::Char('y') | crate::tui::Key::Char('Y') => {
                     self.confirm = None;
                     // The caller launches the task; mark the intent here.
                     match confirm {
                         Confirm::Apply(ids) => self.request(EngineTask::Apply(ids)),
                         Confirm::Rollback(run_id) => self.request(EngineTask::Rollback(run_id)),
+                        // The user confirmed quitting during a run: the
+                        // run loop will join the worker before exiting so
+                        // the manifest gets registered.
+                        Confirm::Quit => self.should_quit = true,
                     }
                 }
                 // No (or esc) cancels: the safe default.
@@ -159,17 +185,34 @@ impl App {
             return;
         }
         match key {
-            crate::tui::Key::Char('q') => {
-                if self.busy() {
-                    self.status = "engine run in progress; wait for it to finish".to_string();
-                } else {
-                    self.should_quit = true;
+            crate::tui::Key::CtrlC => self.request_quit(),
+            crate::tui::Key::Char('q') => self.request_quit(),
+            crate::tui::Key::Esc => {
+                // Escape must not be able to quit the panel while the
+                // engine is busy (finding 7): navigation only.
+                if !self.busy() {
+                    self.go_back();
                 }
             }
-            crate::tui::Key::Esc => self.go_back(),
             crate::tui::Key::Char('?') => self.show_help = true,
             _ => self.on_screen_key(key),
         }
+    }
+
+    /// Quit through the busy gate: while the engine runs, Ctrl-C (or `q`)
+    /// asks for confirmation instead of killing the apply; when idle it
+    /// quits directly. The terminal restore happens in the run loop's
+    /// normal exit path (ratatui::run restore), so the terminal is
+    /// restored on this path too (finding 1).
+    fn request_quit(&mut self) {
+        if self.busy() {
+            if self.confirm.as_ref().map(|c| matches!(c, Confirm::Quit)) != Some(true) {
+                self.confirm = Some(Confirm::Quit);
+                self.status = "engine run in progress — press y to confirm quitting".to_string();
+            }
+            return;
+        }
+        self.should_quit = true;
     }
 
     fn on_filter_key(&mut self, key: crate::tui::Key) {
@@ -345,7 +388,7 @@ mod tests {
     use super::*;
     use crate::tui::model::{RuleRow, RunSummary};
 
-    fn app() -> App {
+    fn make_app() -> App {
         let rows = vec![RuleRow {
             id: "ssh.hardening".to_string(),
             title: "SSH".to_string(),
@@ -373,7 +416,7 @@ mod tests {
 
     #[test]
     fn keys_navigate_between_screens() {
-        let mut app = app();
+        let mut app = make_app();
         assert_eq!(app.screen, Screen::Overview);
         app.on_key(key('r'));
         assert_eq!(app.screen, Screen::Rules);
@@ -389,7 +432,7 @@ mod tests {
 
     #[test]
     fn filter_mode_captures_keys_and_esc_exits() {
-        let mut app = app();
+        let mut app = make_app();
         app.on_key(key('r'));
         app.on_key(key('/'));
         assert_eq!(app.input_mode, InputMode::Filtering);
@@ -406,7 +449,7 @@ mod tests {
 
     #[test]
     fn space_selects_and_apply_requires_confirmation() {
-        let mut app = app();
+        let mut app = make_app();
         app.on_key(key('r'));
         app.on_key(crate::tui::Key::Char(' '));
         assert_eq!(app.rules.selected_ids(), vec!["ssh.hardening"]);
@@ -427,7 +470,7 @@ mod tests {
 
     #[test]
     fn apply_without_selection_shows_status() {
-        let mut app = app();
+        let mut app = make_app();
         app.on_key(key('r'));
         app.on_key(key('a'));
         assert_eq!(app.task, None);
@@ -436,7 +479,7 @@ mod tests {
 
     #[test]
     fn busy_app_ignores_screen_keys() {
-        let mut app = app();
+        let mut app = make_app();
         app.request(EngineTask::Audit);
         app.on_key(key('r'));
         assert_eq!(app.screen, Screen::Overview, "busy app must not navigate");
@@ -450,7 +493,7 @@ mod tests {
 
     #[test]
     fn help_overlay_closes_on_any_key() {
-        let mut app = app();
+        let mut app = make_app();
         app.on_key(key('?'));
         assert!(app.show_help);
         app.on_key(key('x'));
@@ -459,20 +502,53 @@ mod tests {
 
     #[test]
     fn quit_is_blocked_while_busy() {
-        let mut app = app();
+        let mut app = make_app();
         app.request(EngineTask::Audit);
+        // `q` and Ctrl-C while busy ask for confirmation instead of
+        // quitting outright (finding 1, finding 7).
         app.on_key(key('q'));
         assert!(!app.should_quit);
-        app.on_engine_msg(EngineMsg::Failed("boom".to_string()));
+        assert_eq!(app.confirm, Some(Confirm::Quit));
+        // Ctrl-C on the dialog confirms the quit.
+        app.on_key(crate::tui::Key::CtrlC);
+        assert!(app.should_quit, "confirmed quit during a run");
+
+        // Once the engine finished, quitting is direct.
+        let mut idle = make_app();
+        idle.request(EngineTask::Audit);
+        idle.on_engine_msg(EngineMsg::Failed("boom".to_string()));
+        assert_eq!(idle.task, None);
+        assert!(idle.engine_error.as_deref().unwrap().contains("boom"));
+        idle.on_key(key('q'));
+        assert!(idle.should_quit);
+    }
+
+    #[test]
+    fn escape_cannot_quit_or_navigate_while_busy() {
+        let mut app = make_app();
+        app.screen = Screen::Rules;
+        app.request(EngineTask::Audit);
+        app.on_key(crate::tui::Key::Esc);
+        assert_eq!(app.screen, Screen::Rules, "escape must be inert while busy");
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn worker_panic_returns_panel_to_idle() {
+        let mut app = make_app();
+        app.request(EngineTask::Audit);
+        app.on_worker_panic();
         assert_eq!(app.task, None);
-        assert!(app.engine_error.as_deref().unwrap().contains("boom"));
-        app.on_key(key('q'));
-        assert!(app.should_quit);
+        assert!(app.engine_error.is_some());
+        assert!(app.status.contains("crashed"));
+        // The panel is interactive again.
+        app.on_key(key('r'));
+        assert_eq!(app.screen, Screen::Rules);
     }
 
     #[test]
     fn runs_screen_confirm_rolls_back() {
-        let mut app = app();
+        let mut app = make_app();
         app.runs.runs = vec![RunSummary {
             run_id: "20260101".to_string(),
             started_at: String::new(),
@@ -491,7 +567,7 @@ mod tests {
 
     #[test]
     fn already_rolled_back_run_is_refused() {
-        let mut app = app();
+        let mut app = make_app();
         app.runs.runs = vec![RunSummary {
             run_id: "r1".to_string(),
             started_at: String::new(),
