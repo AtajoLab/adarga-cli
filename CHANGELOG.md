@@ -5,13 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## [Unreleased]
 
-### Features
+### Added
 
-* **cli:** redesigned plain output — tables for `audit`/`verify`/`rules list`/`rollback`, grouped `doctor` report, summary lines with the next command, consistent palette (TTY + `NO_COLOR` aware, never the only signal), ASCII fallback for symbols, `indicatif` progress for audits and applies, and one-sentence errors with hints plus `--verbose`
-* **tui:** full-screen panel (`adarga` with no arguments or `adarga tui`) — Overview, Rules with text/category filters and a detail pane, rule details, Runs with rollback, live per-rule apply progress — running the real engine on a background thread; terminal always restored on exit, panic and Ctrl-C
-* **core:** `audit_with_progress` / `apply_with_progress` report per-rule plan/act/verify phases through a callback
+- `adarga update`: self-update from the GitHub releases. Without options
+  it resolves the latest release of `AtajoLab/adarga-cli`, downloads the
+  platform binary (same assets as `install.sh`), verifies it against the
+  release `SHA256SUMS` and replaces the running executable atomically,
+  keeping the previous one as `adarga.prev`. `--check` reports only
+  (exit `0` up to date, `10` when newer, `1` on error, `--format json`
+  supported), `--version <tag>` installs a specific release and `--undo`
+  restores the previous binary. 10s network timeout; offline servers get
+  one clear line and exit `1`. HTTP via `ureq` with `rustls` (no
+  OpenSSL), behind a small client trait so tests use a local server.
+- New-version notice in `adarga doctor`: `Update available: X (run:
+  sudo adarga update)`, checked at most once every 24 hours, cached
+  world-readable in `<state-root>/update-check.json`, bounded to 3
+  seconds, never fails the command, and disableable with
+  `ADARGA_NO_UPDATE_CHECK=1` or `[update] check = false`. The critical
+  commands (`audit`, `apply`, `verify`, `rollback`, `report`, `rules`)
+  never perform the check.
+
+### Changed
+
+- **cli:** redesigned plain output — tables for `audit`/`verify`/`rules list`/`rollback`, grouped `doctor` report, summary lines with the next command, consistent palette (TTY + `NO_COLOR` aware, never the only signal), ASCII fallback for symbols, `indicatif` progress for audits and applies, and one-sentence errors with hints plus `--verbose`
+- **tui:** full-screen panel (`adarga` with no arguments or `adarga tui`) — Overview, Rules with text/category filters and a detail pane, rule details, Runs with rollback, live per-rule apply progress — running the real engine on a background thread; terminal always restored on exit, panic and Ctrl-C
+- **core:** `audit_with_progress` / `apply_with_progress` report per-rule plan/act/verify phases through a callback
 
 Non-interactive behaviour is unchanged: flags, exit codes and `--format json` output keep their meaning.
 
