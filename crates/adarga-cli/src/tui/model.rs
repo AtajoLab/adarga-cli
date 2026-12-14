@@ -955,6 +955,9 @@ mod tests {
                 ],
                 failure: Default::default(),
                 when: None,
+                warning: None,
+                unless_service_active: None,
+                skipped_warning: None,
             },
             Action::CommandEach {
                 argv_template: vec![
@@ -976,6 +979,9 @@ mod tests {
                 ],
                 failure: Default::default(),
                 when: Some("{{ firewall.trusted_interface != '' }}".to_string()),
+                warning: None,
+                unless_service_active: None,
+                skipped_warning: None,
             },
             Action::Command {
                 argv: vec![
@@ -985,6 +991,9 @@ mod tests {
                 ],
                 failure: Default::default(),
                 when: None,
+                warning: None,
+                unless_service_active: None,
+                skipped_warning: None,
             },
         ]
     }

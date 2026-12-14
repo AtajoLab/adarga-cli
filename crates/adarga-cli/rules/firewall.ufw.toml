@@ -1,7 +1,7 @@
 schema = 1
 id = "firewall.ufw"
 title = "Perimeter firewall (UFW)"
-description = "Installs UFW, sets default deny incoming / allow outgoing, opens the configured TCP ports (config key [firewall] allowed_ports) and optionally allows traffic on a trusted interface (config key [firewall] trusted_interface). Ports are applied one command per port, never through a shell string. Addresses CIS Ubuntu 24.04 controls 4.2.1 (package_ufw_installed), 4.2.3 (check_ufw_active, service_ufw_enabled) and 4.2.7 (set_ufw_default_rule)."
+description = "Installs UFW, sets default deny incoming / allow outgoing, opens the configured TCP ports (config key [firewall] allowed_ports) and optionally allows traffic on a trusted interface (config key [firewall] trusted_interface). The policy check parses the Default: line direction by direction and requires Status: active; the optional routed entry is tolerated and output is read in the C locale. Ports are applied one command per port, never through a shell string. Addresses CIS Ubuntu 24.04 controls 4.2.1 (package_ufw_installed), 4.2.3 (check_ufw_active, service_ufw_enabled) and 4.2.7 (set_ufw_default_rule)."
 severity = "high"
 requires_root = true
 safe_in_container = false
@@ -25,12 +25,9 @@ type = "package_installed"
 name = "ufw"
 
 [[audit.checks]]
-type = "command"
-argv = ["ufw", "status", "verbose"]
-expect = { type = "output_contains", patterns = [
-    "Default: deny (incoming)",
-    "Default: allow (outgoing)",
-] }
+type = "ufw_status"
+incoming = "deny"
+outgoing = "allow"
 
 # One clean argv per configured port; `item` is bound to each element.
 [[audit.checks]]

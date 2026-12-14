@@ -122,6 +122,17 @@ pub enum Check {
         #[serde(default)]
         expect: CommandExpect,
     },
+    /// UFW policy check: runs `ufw status verbose`, requires
+    /// `Status: active` and evaluates each default direction on the
+    /// `Default:` line itself (an optional `routed` entry is tolerated).
+    /// Matches elsewhere in the output, inactive or unknown output and
+    /// swapped directions all fail.
+    UfwStatus {
+        /// Expected incoming default, e.g. `deny`.
+        incoming: String,
+        /// Expected outgoing default, e.g. `allow`.
+        outgoing: String,
+    },
     /// Informational swap audit: reports swap entries and whether they look
     /// encrypted. Never changes anything and always passes; the detail
     /// message carries the findings.
@@ -185,6 +196,20 @@ pub enum Action {
         failure: FailurePolicy,
         #[serde(default)]
         when: Option<String>,
+        /// Note prepended to a `failure = "warn"` warning so the record
+        /// states clearly what the failure did not verify (e.g. signature
+        /// freshness) without inventing a cause.
+        #[serde(default)]
+        warning: Option<String>,
+        /// Skip this command when the named systemd service is active.
+        /// Used to avoid launching a second instance of an updater that is
+        /// already running; no service is started or stopped either way.
+        #[serde(default)]
+        unless_service_active: Option<String>,
+        /// Warning recorded when the command is skipped because
+        /// `unless_service_active` is active.
+        #[serde(default)]
+        skipped_warning: Option<String>,
     },
     /// `systemctl enable --now <name>`.
     EnableService {
@@ -293,6 +318,31 @@ pub enum ValidateMode {
     After,
 }
 
+/// Rule-level preflight guard for functions that another implementation
+/// may already own (for example an alternative NTP synchroniser). The
+/// engine probes `provider_services`; when one is active it never writes
+/// configuration or starts this rule's services. If `synchronized_argv`
+/// then proves the function is actually provided, the rule is skipped
+/// with `skip_message`; otherwise it fails with `conflict_message`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuleGuard {
+    /// Service names whose active state indicates an external provider.
+    pub provider_services: Vec<String>,
+    /// Read-only command whose stdout proves synchronisation.
+    pub synchronized_argv: Vec<String>,
+    /// Exact trimmed stdout value (case-insensitive) that proves it.
+    #[serde(default = "default_synchronized_value")]
+    pub synchronized_value: String,
+    /// Message when the provider is active and synchronisation is proven.
+    pub skip_message: String,
+    /// Message when the provider is active but synchronisation is not proven.
+    pub conflict_message: String,
+}
+
+fn default_synchronized_value() -> String {
+    "yes".to_string()
+}
+
 /// The audit phase of a rule: read-only checks, all of which must pass.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Audit {
@@ -324,6 +374,10 @@ pub struct Rule {
     /// Default parameters; overridden by profile and config parameters.
     #[serde(default)]
     pub params: BTreeMap<String, toml::Value>,
+    /// Optional provider guard evaluated before the rule's checks and
+    /// actions.
+    #[serde(default)]
+    pub guard: Option<RuleGuard>,
     pub audit: Audit,
     #[serde(default)]
     pub apply: Option<Apply>,
@@ -416,6 +470,49 @@ impl Rule {
             if let Check::FileMode { mode, .. } = check {
                 validate_mode(&self.id, mode)?;
             }
+            if let Check::UfwStatus { incoming, outgoing } = check {
+                for (direction, value) in [("incoming", incoming), ("outgoing", outgoing)] {
+                    if !matches!(value.as_str(), "allow" | "deny" | "reject") {
+                        return Err(RuleError::new(
+                            &self.id,
+                            format!(
+                                "ufw_status {direction} must be allow, deny or reject (got `{value}`)"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(guard) = &self.guard {
+            if guard.provider_services.is_empty() {
+                return Err(RuleError::new(
+                    &self.id,
+                    "guard.provider_services must not be empty",
+                ));
+            }
+            if guard.provider_services.iter().any(|s| s.trim().is_empty()) {
+                return Err(RuleError::new(
+                    &self.id,
+                    "guard.provider_services must not contain empty names",
+                ));
+            }
+            if guard.synchronized_argv.is_empty()
+                || guard.synchronized_argv.iter().any(|a| a.is_empty())
+            {
+                return Err(RuleError::new(
+                    &self.id,
+                    "guard.synchronized_argv must not be empty",
+                ));
+            }
+            if guard.synchronized_value.trim().is_empty() {
+                return Err(RuleError::new(
+                    &self.id,
+                    "guard.synchronized_value must not be empty",
+                ));
+            }
+            if guard.skip_message.trim().is_empty() || guard.conflict_message.trim().is_empty() {
+                return Err(RuleError::new(&self.id, "guard messages must not be empty"));
+            }
         }
         if let Some(apply) = &self.apply {
             if apply.actions.is_empty() {
@@ -466,9 +563,45 @@ impl Rule {
                 }
             }
             Action::FileMode { mode, .. } => validate_mode(&self.id, mode)?,
-            Action::Command { argv, .. } => {
+            Action::Command {
+                argv,
+                warning,
+                unless_service_active,
+                skipped_warning,
+                ..
+            } => {
                 if argv.is_empty() {
                     return Err(RuleError::new(&self.id, "command argv must not be empty"));
+                }
+                if warning.as_deref().is_some_and(|w| w.trim().is_empty()) {
+                    return Err(RuleError::new(
+                        &self.id,
+                        "command warning must not be empty",
+                    ));
+                }
+                if unless_service_active
+                    .as_deref()
+                    .is_some_and(|s| s.trim().is_empty())
+                {
+                    return Err(RuleError::new(
+                        &self.id,
+                        "command unless_service_active must not be empty",
+                    ));
+                }
+                if skipped_warning.is_some() && unless_service_active.is_none() {
+                    return Err(RuleError::new(
+                        &self.id,
+                        "command skipped_warning requires unless_service_active",
+                    ));
+                }
+                if skipped_warning
+                    .as_deref()
+                    .is_some_and(|w| w.trim().is_empty())
+                {
+                    return Err(RuleError::new(
+                        &self.id,
+                        "command skipped_warning must not be empty",
+                    ));
                 }
             }
             Action::InstallPackages { names, .. } if names.is_empty() => {

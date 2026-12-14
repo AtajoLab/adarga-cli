@@ -448,6 +448,9 @@ pub struct MockSystem {
     /// Prefix-matched command results, tried after exact matches. Used for
     /// argv that embeds run-dependent values (validator temp paths).
     pub command_prefixes: Vec<(Vec<String>, CommandOutput)>,
+    /// Per-command result queues consumed one call at a time, used to model
+    /// state that changes during a run (a service active after remediation).
+    pub command_sequences: RefCell<HashMap<Vec<String>, std::collections::VecDeque<CommandOutput>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -485,6 +488,7 @@ impl MockSystem {
             container: false,
             is_root_flag: true,
             command_prefixes: Vec::new(),
+            command_sequences: RefCell::new(HashMap::new()),
         }
     }
 
@@ -509,6 +513,21 @@ impl MockSystem {
     pub fn add_command(&mut self, argv: &[&str], output: CommandOutput) -> &mut Self {
         self.commands
             .insert(argv.iter().map(|s| s.to_string()).collect(), output);
+        self
+    }
+
+    /// Program a sequence of results for one argv, returned one per
+    /// invocation in order. Lets a test model a service that is inactive
+    /// during the audit and active after remediation. Once the sequence is
+    /// exhausted, matching falls back to the fixed commands.
+    pub fn add_command_sequence(
+        &mut self,
+        argv: &[&str],
+        outputs: Vec<CommandOutput>,
+    ) -> &mut Self {
+        self.command_sequences
+            .borrow_mut()
+            .insert(argv.iter().map(|s| s.to_string()).collect(), outputs.into());
         self
     }
 
@@ -670,6 +689,11 @@ impl System for MockSystem {
     fn run_command(&self, argv: &[&str]) -> Result<CommandOutput, SystemError> {
         let key: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
         self.command_log.borrow_mut().push(key.clone());
+        if let Some(queue) = self.command_sequences.borrow_mut().get_mut(&key) {
+            if let Some(output) = queue.pop_front() {
+                return Ok(output);
+            }
+        }
         if let Some(output) = self.commands.get(&key) {
             return Ok(output.clone());
         }

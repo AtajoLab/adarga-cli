@@ -1,7 +1,7 @@
 schema = 1
 id = "sudo.policy"
 title = "sudo policy hardening"
-description = "Writes /etc/sudoers.d/10-hardening with env_reset, a secure_path, use_pty, command input/output logging (log_input, log_output, iolog_dir from [sudo] iolog_dir) and a credential timeout (timestamps_timeout). The candidate file is validated with `visudo -cf` on a temporary file BEFORE installation, so an invalid sudoers file can never lock the administrator out. Addresses CIS Ubuntu 24.04 controls 5.2.2 (sudo_add_use_pty) and 5.2.3 (sudo_custom_logfile family)."
+description = "Writes /etc/sudoers.d/10-hardening with env_reset, a secure_path, use_pty, command input/output logging (log_input, log_output, iolog_dir from [sudo] iolog_dir) and a credential timeout (timestamp_timeout). The candidate file is validated with `visudo -cf` on a temporary file BEFORE installation, so an invalid sudoers file can never lock the administrator out. The full policy is always kept: when the host validator is incompatible (for example visudo-rs rejecting log_input/log_output) the rule fails with an actionable diagnosis and installs nothing. Addresses CIS Ubuntu 24.04 controls 5.2.2 (sudo_add_use_pty) and 5.2.3 (sudo_custom_logfile family)."
 severity = "high"
 requires_root = true
 safe_in_container = true
@@ -21,7 +21,7 @@ required = ["sudo"]
 
 [params.sudo]
 iolog_dir = "/var/log/sudo-io"
-timestamps_timeout = 15
+timestamp_timeout = 15
 
 [[audit.checks]]
 type = "file_contains"
@@ -32,7 +32,7 @@ all = [
     "Defaults log_input",
     "Defaults log_output",
     "Defaults iolog_dir={{ sudo.iolog_dir }}",
-    "Defaults timestamps_timeout={{ sudo.timestamps_timeout }}",
+    "Defaults timestamp_timeout={{ sudo.timestamp_timeout }}",
 ]
 
 [[audit.checks]]
@@ -52,5 +52,5 @@ Defaults use_pty
 Defaults log_input
 Defaults log_output
 Defaults iolog_dir={{ sudo.iolog_dir }}
-Defaults timestamps_timeout={{ sudo.timestamps_timeout }}
+Defaults timestamp_timeout={{ sudo.timestamp_timeout }}
 """
