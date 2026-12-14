@@ -1,0 +1,28 @@
+adarga  Home / Audit                                                                  profile `base`
+  1 issue to review
+  1 fail · 1 skipped · 1 of 2 checked
+  filter: All (Tab)
+  > FAIL   high   OpenSSH server hardening drop-in
+    SKIP   low    Legal warning banner
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  ssh.hardening  1/2  ·  2 audited
+────────────────────────────────────────────────────────────────────────────────────────────────────
+↑↓ Move  Enter Details  Tab Filter  Esc Back  ? Help
+ready

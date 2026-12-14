@@ -1,28 +1,28 @@
-adarga v0.1.0 · Ubuntu 24.04 LTS · profile `base`
-╭ adarga ─────────╮╭ Rules (2) — 0 selected ───────────────────────╮╭ Focused rule ────────────────╮
-│  Overview  [1]  ││category: all (tab to cycle)                   ││Rule      ssh.hardening       │
-│› Rules  [2]     │╰───────────────────────────────────────────────╯│Title     OpenSSH server harde│
-│  Runs  [3]      │╭───────────────────────────────────────────────╮│Severity  high                │
-│                 ││› [ ] FAIL high  ssh.hardening — OpenSSH server││Last resu FAIL (sshd_config.d │
-│                 ││  [ ] SKIP low   banner.legal — Legal warning b││Remediati available           │
-│                 ││                                               ││Reference ENS op.acc.6 · CIS s│
-│                 ││                                               ││                              │
-│                 ││                                               ││                              │
-│                 ││                                               ││                              │
-│                 ││                                               ││                              │
-│                 ││                                               ││                              │
-│                 ││                                               ││                              │
-│                 ││                                               ││                              │
-│                 ││                                               ││                              │
-│                 ││                                               ││                              │
-│                 ││                                               ││                              │
-│                 ││                                               ││                              │
-│                 ││                                               ││                              │
-│                 ││                                               ││                              │
-│                 ││                                               ││                              │
-│                 ││                                               ││                              │
-│                 ││                                               ││                              │
-│                 ││                                               ││                              │
-╰─────────────────╯╰───────────────────────────────────────────────╯╰──────────────────────────────╯
-↑/↓: move · /: filter · tab: category · space: select · enter: details · a: apply · ?: help · q: qui
-press `a` to run an audit, `?` for help
+adarga  Home / Rules                                                                  profile `base`
+  Rules (2) — 0 selected
+  category: all (Tab) · / to filter
+  > FAIL   high   OpenSSH server hardening drop-in
+    SKIP   low    Legal warning banner
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+↑↓ Move  / Filter  Tab Category  Space Select  Enter Details  a Apply  ? Help
+ready
