@@ -1,0 +1,28 @@
+adarga v0.1.0 · Ubuntu 24.04 LTS · profile `base`
+╭ adarga ─────────╮╭ Host ─────────────────────────────────────╮╭ Rules by result ─────────────────╮
+│› Overview  [1]  ││Field              Value                   ││pass         0                    │
+│  Rules  [2]     ││Operating system   Ubuntu 24.04 LTS        ││fixed        0                    │
+│  Runs  [3]      ││Running as root    no                      ││fail         1                    │
+│                 ││                                           ││error        0                    │
+│                 ││                                           ││skipped      1                    │
+│                 ││                                           ││not audited  0                    │
+│                 ││                                           ││                                  │
+│                 ││                                           ││                                  │
+│                 ││                                           ││                                  │
+│                 ││                                           ││                                  │
+│                 ││                                           ││                                  │
+│                 ││                                           ││                                  │
+│                 ││                                           ││                                  │
+│                 │╰───────────────────────────────────────────╯╰──────────────────────────────────╯
+│                 │╭ Environment ──────────────────────────────────────────────────────────────────╮
+│                 ││Tools present: 7 of 10                                                         │
+│                 ││Running as root: no                                                            │
+│                 ││                                                                               │
+│                 ││Last audit: this session (press `a` to re-run)                                 │
+│                 ││                                                                               │
+│                 ││                                                                               │
+│                 ││                                                                               │
+│                 ││                                                                               │
+╰─────────────────╯╰───────────────────────────────────────────────────────────────────────────────╯
+↑/↓: move · a: audit · r: rules · u: runs · ?: help · q: quit
+press `a` to run an audit, `?` for help

@@ -40,6 +40,35 @@ pub enum EngineError {
     InvalidSelection(usize),
 }
 
+/// Phase of rule processing, reported through [ProgressEvent]s so UIs
+/// can show live progress while the engine runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    /// Read-only compliance checks (the `plan` part of apply).
+    Audit,
+    /// Remediation actions (or plan rendering in a dry run).
+    Act,
+    /// Post-apply verification checks.
+    Verify,
+}
+
+/// Progress event emitted while `audit`/`apply` process rules. `index`
+/// is zero-based over the run's selected rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum ProgressEvent {
+    PhaseStart {
+        rule_id: String,
+        index: usize,
+        total: usize,
+        phase: Phase,
+    },
+    RuleDone {
+        rule_id: String,
+        status: RuleStatus,
+    },
+}
+
 /// Result of an `audit` pass.
 #[derive(Debug, Clone, Serialize)]
 pub struct AuditOutcome {
@@ -661,6 +690,31 @@ fn run_checks(
 
 /// Run the audit phase for the profile (optionally restricted to `only`
 /// rule ids). Read-only: never mutates the host.
+/// Invoke a progress callback with panic containment: a panic in the UI
+/// layer is logged and swallowed so it can never abort the engine run —
+/// most importantly after actions have executed and before the manifest
+/// is saved. Unwind safety: the event payload is plain owned data
+/// (`String`/`usize`/`RuleStatus`), so `catch_unwind` cannot leave
+/// shared state behind; the callback reference itself is `&dyn Fn`, not
+/// `&mut`.
+fn emit(progress: Option<&dyn Fn(ProgressEvent)>, event: ProgressEvent) {
+    let Some(cb) = progress else {
+        return;
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(event)));
+    if let Err(panic) = result {
+        let message = panic
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "non-string panic payload".to_string());
+        tracing::warn!(target: "adarga::engine", "progress callback panicked (event dropped): {message}");
+        // The panic must be visible even without a tracing subscriber:
+        // a dropped progress event means the UI is de-synced from the run.
+        eprintln!("adarga: warning: progress callback panicked; event dropped ({message})");
+    }
+}
+
 pub fn audit(
     system: &dyn System,
     rules: &[Rule],
@@ -668,13 +722,41 @@ pub fn audit(
     config: &toml::Table,
     only: Option<&[String]>,
 ) -> Result<AuditOutcome, EngineError> {
+    audit_with_progress(system, rules, profile, config, only, None)
+}
+
+/// [audit](fn.audit.html) with a progress callback: one `PhaseStart`
+/// before each rule's checks and one `RuleDone` when its status is known.
+pub fn audit_with_progress(
+    system: &dyn System,
+    rules: &[Rule],
+    profile: &ResolvedProfile,
+    config: &toml::Table,
+    only: Option<&[String]>,
+    progress: Option<&dyn Fn(ProgressEvent)>,
+) -> Result<AuditOutcome, EngineError> {
     let selected = select_rules(rules, profile, only)?;
+    let total = selected.len();
     let mut records = Vec::new();
-    for rule in selected {
+    for (index, rule) in selected.into_iter().enumerate() {
+        emit(progress, {
+            ProgressEvent::PhaseStart {
+                rule_id: rule.id.clone(),
+                index,
+                total,
+                phase: Phase::Audit,
+            }
+        });
         let mut record = RuleRecord::new(rule);
         if let Some(reason) = skip_reason(rule, system, profile) {
             record.status = RuleStatus::Skipped;
             record.message = reason;
+            emit(progress, {
+                ProgressEvent::RuleDone {
+                    rule_id: record.id.clone(),
+                    status: record.status,
+                }
+            });
             records.push(record);
             continue;
         }
@@ -686,6 +768,12 @@ pub fn audit(
             Err(e) => {
                 record.status = RuleStatus::Error;
                 record.message = e.to_string();
+                emit(progress, {
+                    ProgressEvent::RuleDone {
+                        rule_id: record.id.clone(),
+                        status: record.status,
+                    }
+                });
                 records.push(record);
                 continue;
             }
@@ -703,6 +791,12 @@ pub fn audit(
                 .unwrap_or_else(|| "audit failed".to_string());
             record.message = first_fail;
         }
+        emit(progress, {
+            ProgressEvent::RuleDone {
+                rule_id: record.id.clone(),
+                status: record.status,
+            }
+        });
         records.push(record);
     }
     Ok(AuditOutcome {
@@ -1423,7 +1517,22 @@ pub fn apply(
     config: &toml::Table,
     options: &ApplyOptions,
 ) -> Result<ApplyOutcome, EngineError> {
+    apply_with_progress(system, rules, profile, config, options, None)
+}
+
+/// [apply](fn.apply.html) with a progress callback: `PhaseStart` for each
+/// rule's audit / act / verify phases and `RuleDone` when its final status
+/// is known.
+pub fn apply_with_progress(
+    system: &dyn System,
+    rules: &[Rule],
+    profile: &ResolvedProfile,
+    config: &toml::Table,
+    options: &ApplyOptions,
+    progress: Option<&dyn Fn(ProgressEvent)>,
+) -> Result<ApplyOutcome, EngineError> {
     let selected = select_rules(rules, profile, options.only.as_deref())?;
+    let total = selected.len();
 
     if !options.dry_run {
         let needs_root = selected.iter().any(|r| r.requires_root);
@@ -1454,11 +1563,25 @@ pub fn apply(
     let mut records: Vec<RuleRecord> = Vec::new();
     let mut temp_counter = 0usize;
 
-    for rule in selected {
+    for (index, rule) in selected.into_iter().enumerate() {
+        emit(progress, {
+            ProgressEvent::PhaseStart {
+                rule_id: rule.id.clone(),
+                index,
+                total,
+                phase: Phase::Audit,
+            }
+        });
         let mut record = RuleRecord::new(rule);
         if let Some(reason) = skip_reason(rule, system, profile) {
             record.status = RuleStatus::Skipped;
             record.message = reason;
+            emit(progress, {
+                ProgressEvent::RuleDone {
+                    rule_id: record.id.clone(),
+                    status: record.status,
+                }
+            });
             records.push(record);
             continue;
         }
@@ -1473,6 +1596,12 @@ pub fn apply(
             Err(e) => {
                 record.status = RuleStatus::Error;
                 record.message = e.to_string();
+                emit(progress, {
+                    ProgressEvent::RuleDone {
+                        rule_id: record.id.clone(),
+                        status: record.status,
+                    }
+                });
                 records.push(record);
                 continue;
             }
@@ -1480,6 +1609,12 @@ pub fn apply(
         if record.passed_audit() {
             record.status = RuleStatus::Pass;
             record.message = "already compliant".to_string();
+            emit(progress, {
+                ProgressEvent::RuleDone {
+                    rule_id: record.id.clone(),
+                    status: record.status,
+                }
+            });
             records.push(record);
             continue;
         }
@@ -1488,12 +1623,26 @@ pub fn apply(
             record.status = RuleStatus::Failed;
             record.message =
                 "not compliant and the rule has no remediation (audit-only rule)".to_string();
+            emit(progress, {
+                ProgressEvent::RuleDone {
+                    rule_id: record.id.clone(),
+                    status: record.status,
+                }
+            });
             records.push(record);
             continue;
         };
 
         // Phase 2 — act (or just report the plan in a dry run).
         if options.dry_run {
+            emit(progress, {
+                ProgressEvent::PhaseStart {
+                    rule_id: rule.id.clone(),
+                    index,
+                    total,
+                    phase: Phase::Act,
+                }
+            });
             let mut planned = Vec::new();
             let mut plan_failed = false;
             for action in &apply.actions {
@@ -1512,10 +1661,24 @@ pub fn apply(
                 RuleStatus::Planned
             };
             record.message = planned.join("; ");
+            emit(progress, {
+                ProgressEvent::RuleDone {
+                    rule_id: record.id.clone(),
+                    status: record.status,
+                }
+            });
             records.push(record);
             continue;
         }
 
+        emit(progress, {
+            ProgressEvent::PhaseStart {
+                rule_id: rule.id.clone(),
+                index,
+                total,
+                phase: Phase::Act,
+            }
+        });
         let mut action_failed = None;
         let mut engine_error: Option<String> = None;
         for action in &apply.actions {
@@ -1543,6 +1706,14 @@ pub fn apply(
 
         // Phase 3 — verify: re-check the rule's own verification checks
         // (or its audit when no explicit verify block exists).
+        emit(progress, {
+            ProgressEvent::PhaseStart {
+                rule_id: rule.id.clone(),
+                index,
+                total,
+                phase: Phase::Verify,
+            }
+        });
         let verify_checks = rule
             .verify
             .as_ref()
@@ -1574,6 +1745,12 @@ pub fn apply(
                 .unwrap_or_else(|| "verification failed".to_string());
             record.message = format!("verification failed: {first_fail}");
         }
+        emit(progress, {
+            ProgressEvent::RuleDone {
+                rule_id: record.id.clone(),
+                status: record.status,
+            }
+        });
         records.push(record);
     }
 

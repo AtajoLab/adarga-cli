@@ -15,8 +15,14 @@ adarga-core = { path = "crates/adarga-core" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
+comfy-table = "8"
+crossterm = "0.29"
+dialoguer = "0.12"
 include_dir = "0.7"
+indicatif = "0.18"
 libc = "0.2"
+owo-colors = { version = "4", features = ["supports-colors"] }
+ratatui = "0.30"
 minijinja = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

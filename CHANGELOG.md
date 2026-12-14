@@ -27,6 +27,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   commands (`audit`, `apply`, `verify`, `rollback`, `report`, `rules`)
   never perform the check.
 
+### Changed
+
+- **cli:** redesigned plain output — tables for `audit`/`verify`/`rules list`/`rollback`, grouped `doctor` report, summary lines with the next command, consistent palette (TTY + `NO_COLOR` aware, never the only signal), ASCII fallback for symbols, `indicatif` progress for audits and applies, and one-sentence errors with hints plus `--verbose`
+- **tui:** full-screen panel (`adarga` with no arguments or `adarga tui`) — Overview, Rules with text/category filters and a detail pane, rule details, Runs with rollback, live per-rule apply progress — running the real engine on a background thread; terminal always restored on exit, panic and Ctrl-C
+- **core:** `audit_with_progress` / `apply_with_progress` report per-rule plan/act/verify phases through a callback
+
+Non-interactive behaviour is unchanged: flags, exit codes and `--format json` output keep their meaning.
+
 ## [0.1.1](https://github.com/AtajoLab/adarga-cli/compare/v0.1.0...v0.1.1) (2026-12-13)
 
 

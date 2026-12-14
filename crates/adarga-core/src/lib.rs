@@ -14,8 +14,8 @@ pub use config::{
     deep_merge, load_config_table, resolve_params, ConfigError, Profile, ResolvedProfile,
 };
 pub use engine::{
-    apply, audit, selected_rule_ids, ApplyOptions, ApplyOutcome, AuditOutcome, EngineError,
-    SnapshotKind,
+    apply, apply_with_progress, audit, audit_with_progress, selected_rule_ids, ApplyOptions,
+    ApplyOutcome, AuditOutcome, EngineError, Phase, ProgressEvent, SnapshotKind,
 };
 pub use journal::{
     is_rolled_back, latest_run_dir, list_runs, load_manifest, mark_rolled_back, new_run_id,

@@ -1,0 +1,28 @@
+adarga v0.1.0 · Ubuntu 24.04 LTS · profile `base`
+╭ adarga ─────────╮╭ Runs ─────────────────────────────────────────╮╭ Focused run ─────────────────╮
+│  Overview  [1]  ││  RUN                KIND       STATE          ││Run       20260101T0000       │
+│  Rules  [2]     ││› 20260101T0000      applied    active         ││Started   2026-01-01T00:00:00Z│
+│› Runs  [3]      ││                                               ││Profile   base                │
+│                 ││                                               ││Kind      applied             │
+│                 ││                                               ││State     active              │
+│                 ││                                               ││Results   0 pass · 0 fixed · 0│
+│                 ││                                               ││Rules     ssh.hardening       │
+│                 ││                                               ││                              │
+│                 ││                                               ││                              │
+│                 ││                                               ││                              │
+│                 ││                                               ││                              │
+│                 ││                                               ││                              │
+│                 ││                                               ││                              │
+│                 ││                                               ││                              │
+│                 ││                                               ││                              │
+│                 ││                                               ││                              │
+│                 ││                                               ││                              │
+│                 ││                                               ││                              │
+│                 ││                                               ││                              │
+│                 ││                                               ││                              │
+│                 ││                                               ││                              │
+│                 ││                                               ││                              │
+│                 ││                                               ││                              │
+╰─────────────────╯╰───────────────────────────────────────────────╯╰──────────────────────────────╯
+↑/↓: move · enter: rollback · esc: back · ?: help · q: quit
+press `a` to run an audit, `?` for help

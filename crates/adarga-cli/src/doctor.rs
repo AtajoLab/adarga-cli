@@ -160,11 +160,8 @@ pub fn print_report(items: &[DoctorItem], format: &str) -> Result<(), String> {
             Ok(())
         }
         "text" => {
-            println!("adarga doctor — host report");
-            println!();
-            for item in items {
-                println!("{:<24} {}", item.label, item.value);
-            }
+            let ctx = crate::ui::RenderContext::detect();
+            print!("{}", crate::ui::views::doctor_report(items, &ctx));
             Ok(())
         }
         other => Err(format!("unknown format `{other}` (expected text or json)")),

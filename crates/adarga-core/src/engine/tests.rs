@@ -1283,3 +1283,152 @@ mode = "0644"
     let owner = system.file_owner("/etc/banner.conf").unwrap();
     assert_eq!(owner.user_name.as_deref(), Some("root"));
 }
+
+#[test]
+fn audit_with_progress_reports_phase_and_done_events() {
+    let system = MockSystem::new();
+    let rules = vec![banner_rule()];
+
+    let events = std::cell::RefCell::new(Vec::new());
+    let outcome = audit_with_progress(
+        &system,
+        &rules,
+        &base_profile(),
+        &empty_config(),
+        None,
+        Some(&|event| events.borrow_mut().push(event)),
+    )
+    .unwrap();
+    let events = events.into_inner();
+
+    assert!(!outcome.all_passed());
+    assert_eq!(
+        events,
+        vec![
+            ProgressEvent::PhaseStart {
+                rule_id: "banner.legal".to_string(),
+                index: 0,
+                total: 1,
+                phase: Phase::Audit,
+            },
+            ProgressEvent::RuleDone {
+                rule_id: "banner.legal".to_string(),
+                status: RuleStatus::Failed,
+            },
+        ]
+    );
+}
+
+#[test]
+fn apply_with_progress_reports_audit_act_verify_phases() {
+    let system = MockSystem::new();
+    system.add_file_mode("/etc/issue", "Welcome to the server.\n", 0o644);
+    let rules = vec![banner_rule()];
+
+    let events = std::cell::RefCell::new(Vec::new());
+    let outcome = apply_with_progress(
+        &system,
+        &rules,
+        &base_profile(),
+        &empty_config(),
+        &opts(None, false),
+        Some(&|event| events.borrow_mut().push(event)),
+    )
+    .unwrap();
+    let events = events.into_inner();
+
+    assert_eq!(outcome.records[0].status, RuleStatus::Fixed);
+    assert_eq!(
+        events,
+        vec![
+            ProgressEvent::PhaseStart {
+                rule_id: "banner.legal".to_string(),
+                index: 0,
+                total: 1,
+                phase: Phase::Audit,
+            },
+            ProgressEvent::PhaseStart {
+                rule_id: "banner.legal".to_string(),
+                index: 0,
+                total: 1,
+                phase: Phase::Act,
+            },
+            ProgressEvent::PhaseStart {
+                rule_id: "banner.legal".to_string(),
+                index: 0,
+                total: 1,
+                phase: Phase::Verify,
+            },
+            ProgressEvent::RuleDone {
+                rule_id: "banner.legal".to_string(),
+                status: RuleStatus::Fixed,
+            },
+        ]
+    );
+}
+
+#[test]
+fn apply_with_progress_reports_compliant_rule_without_act_phase() {
+    // An already-compliant rule finishes in the audit phase.
+    let system = MockSystem::new();
+    system.add_file("/etc/issue", "Authorized uses only. Hello.\n");
+    let rules = vec![banner_rule()];
+
+    let events = std::cell::RefCell::new(Vec::new());
+    apply_with_progress(
+        &system,
+        &rules,
+        &base_profile(),
+        &empty_config(),
+        &opts(None, false),
+        Some(&|event| events.borrow_mut().push(event)),
+    )
+    .unwrap();
+    let events = events.into_inner();
+
+    assert_eq!(events.len(), 2);
+    assert!(
+        matches!(
+            &events[0],
+            ProgressEvent::PhaseStart {
+                phase: Phase::Audit,
+                ..
+            }
+        ),
+        "unexpected first event: {:?}",
+        events[0]
+    );
+    assert_eq!(
+        events[1],
+        ProgressEvent::RuleDone {
+            rule_id: "banner.legal".to_string(),
+            status: RuleStatus::Pass,
+        }
+    );
+}
+
+#[test]
+fn progress_callback_panics_do_not_abort_the_run() {
+    // A panicking UI callback must never leave applied changes without a
+    // journal: the engine contains the unwind and keeps processing.
+    let system = MockSystem::new();
+    system.add_file_mode("/etc/issue", "Welcome to the server.\n", 0o644);
+    let rules = vec![banner_rule()];
+
+    let outcome = apply_with_progress(
+        &system,
+        &rules,
+        &base_profile(),
+        &empty_config(),
+        &opts(None, false),
+        Some(&|_event| panic!("UI layer exploded")),
+    )
+    .unwrap();
+
+    // The run completed and was journalled despite the panicking callback.
+    assert_eq!(outcome.records[0].status, RuleStatus::Fixed);
+    let run_id = outcome.run_id.expect("run journalled");
+    let run_dir = journal::run_dir(STATE_ROOT, &run_id);
+    let record = journal::load_manifest(&system, &run_dir).unwrap();
+    assert_eq!(record.rules[0].status, RuleStatus::Fixed);
+}
