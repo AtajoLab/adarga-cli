@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0](https://github.com/AtajoLab/adarga-cli/compare/v0.1.1...v0.2.0) (2026-12-14)
+
+
+### Features
+
+* **ci:** publish install.sh with every release and document the release installer ([a82a76a](https://github.com/AtajoLab/adarga-cli/commit/a82a76a659c2efa30fdadebdfcd160f67c8ce83a))
+* **ci:** publish install.sh with every release and document the release installer ([43d89c5](https://github.com/AtajoLab/adarga-cli/commit/43d89c57afa87c952cc4c96548a4e237a6a39b0b))
+* **cli,tui:** friendly plain output and designed panel ([6dab07c](https://github.com/AtajoLab/adarga-cli/commit/6dab07ce8b4c06d7324759c6ad53b4731b858b7e))
+* **cli:** redesign audit and apply output with per-rule progress ([77dbfa0](https://github.com/AtajoLab/adarga-cli/commit/77dbfa0188b9e5a9026460d759c2b22c51c3ae7d))
+* **cli:** update command and new-version notice ([2ced562](https://github.com/AtajoLab/adarga-cli/commit/2ced562320ddf35bdd50e8be436e57b63292003a))
+* **cli:** update command with atomic self-replacement ([0e30a93](https://github.com/AtajoLab/adarga-cli/commit/0e30a939e3a09b7426ac17da7fc62657edfc4158))
+* hybrid terminal experience (polished plain output + full-screen panel) ([44ea17c](https://github.com/AtajoLab/adarga-cli/commit/44ea17c109d5bc33f20edade591cb5f41b4e7975))
+
+
+### Bug Fixes
+
+* **ci:** pass the repository to the release dispatch ([61a75fc](https://github.com/AtajoLab/adarga-cli/commit/61a75fcc6541c6f5e264f60a0e56f2f003eae55d))
+* **ci:** pass the repository to the release dispatch ([6bb3b62](https://github.com/AtajoLab/adarga-cli/commit/6bb3b62679d2c90ff10a31b790c54c70e5cce998))
+* **ci:** upload release assets with gh instead of the release action ([742f875](https://github.com/AtajoLab/adarga-cli/commit/742f875040a9e15f6f8cf7c7d275290b7fae1550))
+* **ci:** upload release assets with gh instead of the release action ([ebad032](https://github.com/AtajoLab/adarga-cli/commit/ebad032a51b23363c00c4994493ea59681129beb))
+* **cli,tui,core:** robustness and safety of panel and engine ([dffcaa5](https://github.com/AtajoLab/adarga-cli/commit/dffcaa51951b0bd75a5589d563b64e5ecc3a5fdd))
+* **cli,ui:** readable record table and graceful terminal degradation ([cec5e93](https://github.com/AtajoLab/adarga-cli/commit/cec5e93d7ef13f49edd4a0d7cbddec193004f75b))
+* **cli:** harden update against partial writes, planted symlinks and root-supplied overrides ([a2f2e17](https://github.com/AtajoLab/adarga-cli/commit/a2f2e17d166592eea527b9c55e50bf743f7f9ddd))
+* **cli:** never write escape sequences to non-TTY stdout ([c3a7dd2](https://github.com/AtajoLab/adarga-cli/commit/c3a7dd2e79268e0739151030c576552939c34831))
+
 ## [Unreleased]
 
 ### Added
