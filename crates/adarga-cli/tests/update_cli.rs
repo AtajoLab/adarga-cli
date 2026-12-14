@@ -34,6 +34,11 @@ fn unique_dir(label: &str) -> PathBuf {
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
+    // Private directory: `adarga update` refuses group/world-writable
+    // install directories by design, and the default temp umask is
+    // 0775.
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     dir
 }
 
@@ -497,5 +502,58 @@ fn update_check_json_with_missing_release_exits_1() {
     );
     assert_eq!(exit_code(&output), 1);
     assert!(!stderr(&output).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// --------------------------------------------- review round 2 (PR #17)
+
+#[test]
+fn api_404_maps_to_release_does_not_exist() {
+    // Server with an empty API: /releases/latest answers 404 like the
+    // real GitHub API when no release exists.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut s = stream;
+            let _ = s.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 3\r\nConnection: close\r\n\r\n404",
+            );
+        }
+    });
+    let dir = unique_dir("api-404");
+    let exe = install_fake_adarga(&dir);
+    let api = format!("http://127.0.0.1:{port}/api");
+    let output = run_adarga(&exe, &["update", "--check"], &api, "http://127.0.0.1:1/dl");
+
+    assert_eq!(exit_code(&output), 1);
+    let err = stderr(&output);
+    assert!(
+        err.contains("no published release") || err.contains("does not exist"),
+        "404 must map to a release-not-found message: {err}"
+    );
+    assert!(err.trim_end().lines().count() == 1, "one line: {err}");
+    assert!(!err.contains("panicked"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn json_format_without_check_is_rejected() {
+    let dir = unique_dir("json-no-check");
+    let exe = install_fake_adarga(&dir);
+    let output = run_adarga(
+        &exe,
+        &["update", "--format", "json"],
+        "http://127.0.0.1:1/api",
+        "http://127.0.0.1:1/dl",
+    );
+    assert_eq!(exit_code(&output), 1);
+    assert!(
+        stderr(&output).contains("--format json is only supported with --check"),
+        "{}",
+        stderr(&output)
+    );
+    // No network was needed and nothing was installed.
+    assert_eq!(std::fs::read(&exe).unwrap(), std::fs::read(BIN).unwrap());
     let _ = std::fs::remove_dir_all(&dir);
 }

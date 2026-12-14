@@ -11,8 +11,8 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 
 use super::{
-    read_to_end_limited, Asset, Release, ReleaseAssets, ReleaseClient, Target, ENV_API_URL,
-    ENV_DOWNLOAD_URL, SUMS_ASSET,
+    overrides_allowed, read_to_end_limited, Asset, Release, ReleaseAssets, ReleaseClient, Target,
+    ENV_API_URL, ENV_DOWNLOAD_URL, SUMS_ASSET,
 };
 
 /// Hard timeout for every network call of `adarga update`.
@@ -28,13 +28,21 @@ const DEFAULT_DOWNLOAD_URL: &str = "https://github.com/AtajoLab/adarga-cli/relea
 /// Refuse absurd payloads: release binaries are a few megabytes.
 const MAX_BODY: usize = 256 * 1024 * 1024;
 
-/// Test-only GitHub API base override.
+/// Test-only GitHub API base override. Ignored when running as root
+/// (see [`overrides_allowed`]): a `sudo adarga update` must always
+/// talk to the real GitHub endpoints, whatever the environment says.
 pub fn api_base() -> String {
+    if !overrides_allowed() {
+        return DEFAULT_API_URL.to_string();
+    }
     std::env::var(ENV_API_URL).unwrap_or_else(|_| DEFAULT_API_URL.to_string())
 }
 
-/// Test-only download base override.
+/// Test-only download base override; same root gating as [`api_base`].
 pub fn download_base() -> String {
+    if !overrides_allowed() {
+        return DEFAULT_DOWNLOAD_URL.to_string();
+    }
     std::env::var(ENV_DOWNLOAD_URL).unwrap_or_else(|_| DEFAULT_DOWNLOAD_URL.to_string())
 }
 

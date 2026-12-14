@@ -177,14 +177,32 @@ pub struct InstallOptions {
     pub prev: PathBuf,
 }
 
+/// Whether the test-only environment overrides may apply. They are
+/// ignored whenever the effective user is root: with a sudoers
+/// configuration that preserves the environment (`env_keep`, `SETENV`,
+/// `sudo -E`), a non-root user could otherwise point a `sudo adarga
+/// update` at an attacker-controlled server (API and SHA256SUMS come
+/// from the same overridden base, so the checksum would anchor
+/// nothing) or, via `ADARGA_CURRENT_EXE`, redirect root's write target.
+/// Tests and non-root users are unaffected.
+pub fn overrides_allowed() -> bool {
+    let euid = unsafe { libc::geteuid() };
+    euid != 0
+}
+
 impl Default for InstallOptions {
     fn default() -> Self {
         // Production target: the running binary itself. The test-only
-        // ADARGA_CURRENT_EXE override redirects it to a sandbox copy.
-        let exe = std::env::var_os(ENV_CURRENT_EXE)
-            .map(PathBuf::from)
-            .or_else(|| std::env::current_exe().ok())
-            .unwrap_or_else(|| PathBuf::from("adarga"));
+        // ADARGA_CURRENT_EXE override redirects it to a sandbox copy,
+        // and is ignored under root (see [`overrides_allowed`]).
+        let exe = if overrides_allowed() {
+            std::env::var_os(ENV_CURRENT_EXE)
+                .map(PathBuf::from)
+                .or_else(|| std::env::current_exe().ok())
+                .unwrap_or_else(|| PathBuf::from("adarga"))
+        } else {
+            std::env::current_exe().unwrap_or_else(|_| PathBuf::from("adarga"))
+        };
         let prev = prev_path(&exe);
         InstallOptions { exe, prev }
     }
@@ -198,6 +216,26 @@ pub fn prev_path(exe: &Path) -> PathBuf {
         .unwrap_or_else(|| "adarga".into());
     name.push(PREV_SUFFIX);
     exe.with_file_name(name)
+}
+
+/// Detect and resolve an interrupted swap: if a previous crash (or
+/// SIGKILL) left `exe` missing while `prev` exists, restore `prev` to
+/// `exe` so the install path always holds a runnable binary before the
+/// new operation starts.
+fn recover_interrupted_swap(options: &InstallOptions) -> Result<()> {
+    let (exe, prev) = (&options.exe, &options.prev);
+    if exe.symlink_metadata().is_ok() || !prev.is_file() {
+        return Ok(());
+    }
+    std::fs::rename(prev, exe).with_context(|| {
+        format!(
+            "an interrupted update left {} missing; restoring the backup from {} failed",
+            exe.display(),
+            prev.display()
+        )
+    })?;
+    set_mode_0755(exe).ok();
+    Ok(())
 }
 
 /// Map the running platform to the release asset name, mirroring
@@ -285,6 +323,7 @@ fn install_assets(
     assets: &ReleaseAssets,
     options: &InstallOptions,
 ) -> Result<()> {
+    recover_interrupted_swap(options)?;
     ensure_writable(&options.exe)?;
 
     let binary = client.download(&assets.binary)?;
@@ -305,6 +344,7 @@ fn install_assets(
 
 /// Restore the previously saved binary (`adarga update --undo`).
 pub fn undo(options: &InstallOptions) -> Result<()> {
+    recover_interrupted_swap(options)?;
     let prev = &options.prev;
     if !prev.is_file() {
         return Err(anyhow!(
@@ -324,7 +364,11 @@ pub fn undo(options: &InstallOptions) -> Result<()> {
 }
 
 /// Fail early with a clear message when the user cannot replace the
-/// binary (typical for `/usr/local/bin` as non-root).
+/// binary (typical for `/usr/local/bin` as non-root), or when the
+/// directory is writable by group or others: `adarga.prev` lives next
+/// to the binary and a peer-writable directory would let another local
+/// user pre-plant a payload that `--undo` (or a later update's backup
+/// rotation) installs.
 fn ensure_writable(exe: &Path) -> Result<()> {
     if exe.is_file() && !writable(exe) {
         return Err(anyhow!(
@@ -341,8 +385,35 @@ fn ensure_writable(exe: &Path) -> Result<()> {
                 dir.display()
             ));
         }
+        let (group_writable, world_writable) = dir_writable_by(dir);
+        if group_writable || world_writable {
+            return Err(anyhow!(
+                "refusing to update: {} is writable by {} (mode {:#o}); adarga.prev and the staged binary would be trustable only by their owner. Fix the permissions (e.g. chmod go-w {}) and retry",
+                dir.display(),
+                if group_writable && world_writable { "group or others" } else if group_writable { "group" } else { "others" },
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    std::fs::metadata(dir)
+                        .map(|m| m.mode() & 0o777)
+                        .unwrap_or(0)
+                },
+                dir.display()
+            ));
+        }
     }
     Ok(())
+}
+
+/// Whether the directory is writable by group and/or others.
+fn dir_writable_by(dir: &Path) -> (bool, bool) {
+    match std::fs::metadata(dir) {
+        Ok(meta) => {
+            use std::os::unix::fs::MetadataExt;
+            let mode = meta.mode();
+            (mode & 0o020 != 0, mode & 0o002 != 0)
+        }
+        Err(_) => (true, true),
+    }
 }
 
 /// Whether the current user may write this file. Uses `access(2)`, not
@@ -368,48 +439,65 @@ fn writable_dir(dir: &Path) -> bool {
     unsafe { libc::access(cdir.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
 }
 
-/// Write `data` to a unique 0755 temp file in `exe`'s directory.
-fn write_staging_file(exe: &Path, data: &[u8]) -> Result<PathBuf> {
+/// Write `data` to a unique temporary file in `dir` with mode `mode`,
+/// created with `create_new` (so an existing symlink or file at any
+/// candidate name is never followed or truncated), fsynced, and cleaned
+/// up on every error path: a failed write or permission fix removes the
+/// partial file before returning.
+fn write_temp_file(dir: &Path, prefix: &str, data: &[u8], mode: u32) -> Result<PathBuf> {
     use std::io::Write;
-    let dir = exe
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let unique = std::process::id()
+    use std::os::unix::fs::PermissionsExt;
+    let unique = std::process::id() as u64
         ^ (SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.subsec_nanos())
+            .map(|d| d.subsec_nanos() as u64)
             .unwrap_or(0));
-    for attempt in 0..64 {
-        let name = format!(
-            ".{}.new-{:x}-{}",
-            exe.file_name().and_then(|n| n.to_str()).unwrap_or("adarga"),
-            unique,
-            attempt
-        );
-        let staging = dir.join(name);
+    for attempt in 0..64u64 {
+        let temp = dir.join(format!("{prefix}{unique:x}-{attempt}"));
         let mut file = match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&staging)
+            .open(&temp)
         {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
-                return Err(e).with_context(|| format!("creating temp file {}", staging.display()))
+                return Err(e).with_context(|| format!("creating temp file {}", temp.display()))
             }
         };
-        file.write_all(data)
-            .with_context(|| format!("writing temp file {}", staging.display()))?;
-        file.sync_all().ok();
+        let write_result = (|| -> Result<()> {
+            file.write_all(data)
+                .with_context(|| format!("writing temp file {}", temp.display()))?;
+            file.sync_all().ok();
+            file.set_permissions(std::fs::Permissions::from_mode(mode))
+                .with_context(|| format!("setting mode {mode:o} on {}", temp.display()))?;
+            Ok(())
+        })();
         drop(file);
-        set_mode_0755(&staging)?;
-        return Ok(staging);
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&temp);
+            return Err(error);
+        }
+        return Ok(temp);
     }
     Err(anyhow!(
         "could not create a unique temp file in {}",
         dir.display()
     ))
+}
+
+/// Stage the new binary next to `exe` (same directory, so the later
+/// rename stays on one filesystem).
+fn write_staging_file(exe: &Path, data: &[u8]) -> Result<PathBuf> {
+    let dir = exe
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let prefix = format!(
+        ".{}.new-",
+        exe.file_name().and_then(|n| n.to_str()).unwrap_or("adarga")
+    );
+    write_temp_file(dir, &prefix, data, 0o755)
 }
 
 fn set_mode_0755(path: &Path) -> Result<()> {
@@ -429,6 +517,13 @@ fn swap_binary(exe: &Path, staging: &Path, prev: &Path) -> Result<()> {
     // backup must not block the update itself).
     if exe.is_file() {
         if let Err(error) = std::fs::rename(exe, prev) {
+            // `rename` would replace a symlink at `prev` wholesale, but
+            // the copy fallback would follow it and write through it;
+            // drop any such symlink first so the backup is always a
+            // fresh, own file.
+            if prev.symlink_metadata().is_ok() {
+                let _ = std::fs::remove_file(prev);
+            }
             if std::fs::copy(exe, prev).is_ok() {
                 set_mode_0755(prev).ok();
             }
@@ -470,20 +565,27 @@ pub fn load_cache(state_root: &Path) -> Option<UpdateCheckCache> {
 }
 
 /// Persist the cache world-readable (only the version and time).
+///
+/// Written through a fresh temporary file (never following an existing
+/// symlink at the target) and renamed over the final path, so a crash
+/// never leaves a partial file and a planted symlink is replaced, not
+/// followed.
 pub fn store_cache(state_root: &Path, cache: &UpdateCheckCache) -> Result<()> {
     std::fs::create_dir_all(state_root)
         .with_context(|| format!("creating state root {}", state_root.display()))?;
     let path = state_root.join(CACHE_FILE);
     let text = serde_json::to_string(cache)?;
-    std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
-    set_world_readable(&path).ok();
+    let temp = write_temp_file(
+        state_root,
+        ".update-check.json-new-",
+        text.as_bytes(),
+        0o644,
+    )?;
+    if let Err(error) = std::fs::rename(&temp, &path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error).with_context(|| format!("writing {}", path.display()));
+    }
     Ok(())
-}
-
-fn set_world_readable(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
-        .with_context(|| format!("setting mode 0644 on {}", path.display()))
 }
 
 /// Whether the update notice is disabled by `ADARGA_NO_UPDATE_CHECK=1`.
@@ -642,11 +744,13 @@ fn run_update(options: &UpdateOptions) -> Result<i32> {
     if options.undo {
         undo(&install_options)?;
         println!(
-            "Restored the previous binary ({} -> {})",
+            "Swapped back to the previous binary ({} -> {})",
             install_options.prev.display(),
             install_options.exe.display()
         );
-        println!("The binary it replaced is now kept as adarga.prev (undo again to switch back).");
+        println!(
+            "The binary it replaced is now kept as adarga.prev: run `adarga update --undo` again to re-apply the update (undo toggles back and forth)."
+        );
         return Ok(EXIT_OK);
     }
 

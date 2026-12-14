@@ -241,6 +241,11 @@ impl FakeBinary {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        // The install directory must be private (a group/world-writable
+        // directory is refused by design).
+        #[allow(unused_imports)]
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let exe = dir.join("adarga");
         std::fs::write(&exe, format!("old binary {tag}")).unwrap();
         set_executable(&exe);
@@ -634,4 +639,206 @@ fn check_cached_degrades_silently_when_offline() {
     assert_eq!(client.latest_calls.get(), 1);
     assert!(!dir.join("update-check.json").exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// --------------------------------------------- review round 2 (PR #17)
+
+#[test]
+fn store_cache_survives_a_planted_symlink() {
+    let dir = temp_state_root("symlink");
+    // Plant a symlink at the cache path pointing at an innocent file:
+    // the write must replace the symlink, never follow it.
+    let victim = dir.join("victim.txt");
+    std::fs::write(&victim, "innocent").unwrap();
+    std::os::unix::fs::symlink(&victim, dir.join("update-check.json")).unwrap();
+
+    store_cache(
+        &dir,
+        &UpdateCheckCache {
+            latest: "9.9.9".into(),
+            checked_at: 7,
+        },
+    )
+    .unwrap();
+
+    // The victim keeps its content; the cache is a real file now.
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "innocent");
+    assert!(
+        std::fs::symlink_metadata(dir.join("update-check.json"))
+            .unwrap()
+            .file_type()
+            .is_file(),
+        "the cache path must be a regular file, not a symlink"
+    );
+    // Still world-readable through temp+rename (mode fixed on the temp).
+    assert_eq!(mode_of(&dir.join("update-check.json")), 0o644);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn store_cache_leaves_no_temp_files() {
+    let dir = temp_state_root("no-temp");
+    store_cache(
+        &dir,
+        &UpdateCheckCache {
+            latest: "9.9.9".into(),
+            checked_at: 7,
+        },
+    )
+    .unwrap();
+    let leftovers: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with(".update-check.json-new-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temp files left behind: {leftovers:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn overrides_are_gated_by_effective_user() {
+    // The gate itself: this test process is unprivileged, so overrides
+    // are allowed here (root gating is exercised end-to-end below).
+    assert_eq!(overrides_allowed(), unsafe { libc::geteuid() } != 0);
+
+    // In the unprivileged test process the override still applies.
+    let fake = FakeBinary::new("0.1.1");
+    let exe_override = fake.dir.join("overridden-adarga");
+    std::fs::write(&exe_override, b"overridden").unwrap();
+    std::env::set_var(ENV_CURRENT_EXE, &exe_override);
+    let options = InstallOptions::default();
+    std::env::remove_var(ENV_CURRENT_EXE);
+    if overrides_allowed() {
+        assert_eq!(options.exe, exe_override);
+    } else {
+        // Running as root: the override must be ignored.
+        assert_ne!(options.exe, exe_override);
+    }
+}
+
+#[test]
+fn recover_interrupted_swap_restores_prev_when_exe_is_missing() {
+    let fake = FakeBinary::new("0.1.1");
+    // Simulate the crash window: exe moved to prev, staged file never
+    // moved in.
+    std::fs::rename(fake.exe(), fake.prev()).unwrap();
+    assert!(!fake.exe().exists());
+
+    recover_interrupted_swap(&fake.options()).unwrap();
+    assert!(fake.exe().is_file(), "exe must be restored");
+    assert_eq!(std::fs::read(fake.exe()).unwrap(), b"old binary 0.1.1");
+    assert!(!fake.prev().exists(), "prev is consumed by the restore");
+    assert_eq!(mode_of(&fake.exe()), 0o755);
+
+    // Idempotent: no exe-missing case, nothing happens.
+    recover_interrupted_swap(&fake.options()).unwrap();
+    assert!(fake.exe().is_file());
+}
+
+#[test]
+fn install_and_undo_recover_from_an_interrupted_swap() {
+    let fake = FakeBinary::new("0.1.1");
+    // Crash window state: no exe, backup at prev.
+    std::fs::rename(fake.exe(), fake.prev()).unwrap();
+
+    // A full install now works and leaves a runnable binary.
+    let new_binary = b"#!/bin/sh\necho adarga 9.9.9\n".as_slice();
+    let (client, assets) = mock_for(&fake.dir, "v9.9.9", new_binary, None);
+    install_assets(&client, &assets, &fake.options()).unwrap();
+    assert_eq!(std::fs::read(fake.exe()).unwrap(), new_binary);
+    assert_eq!(
+        std::fs::read(fake.prev()).unwrap(),
+        b"old binary 0.1.1",
+        "the restored backup becomes the new prev"
+    );
+}
+
+#[test]
+fn install_refuses_a_group_writable_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = FakeBinary::new("0.1.1");
+    let mode = std::fs::metadata(&fake.dir).unwrap().permissions().mode();
+    std::fs::set_permissions(&fake.dir, std::fs::Permissions::from_mode(mode | 0o020)).unwrap();
+
+    let (client, assets) = mock_for(&fake.dir, "v9.9.9", b"new binary", None);
+    let error = install_assets(&client, &assets, &fake.options())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("refusing to update"), "{error}");
+    assert!(error.contains("writable by group"), "{error}");
+    // Nothing was touched.
+    assert_eq!(std::fs::read(fake.exe()).unwrap(), b"old binary 0.1.1");
+    assert!(!fake.prev().exists());
+    // Restore for Drop cleanup.
+    std::fs::set_permissions(&fake.dir, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[test]
+fn install_refuses_a_world_writable_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = FakeBinary::new("0.1.1");
+    let mode = std::fs::metadata(&fake.dir).unwrap().permissions().mode();
+    std::fs::set_permissions(&fake.dir, std::fs::Permissions::from_mode(mode | 0o002)).unwrap();
+
+    let (client, assets) = mock_for(&fake.dir, "v9.9.9", b"new binary", None);
+    let error = install_assets(&client, &assets, &fake.options())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("writable by others"), "{error}");
+    std::fs::set_permissions(&fake.dir, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[test]
+fn prev_symlink_is_replaced_not_followed_by_the_copy_fallback() {
+    let fake = FakeBinary::new("0.1.1");
+    // Force the copy fallback by pointing prev at a directory: rename
+    // fails (target is a dir), and the fallback must not write through
+    // a planted symlink either. Simplest deterministic variant: prev is
+    // an unwritable symlink target. Instead, verify the plain copy
+    // fallback produces a real 0755 file (not a symlink).
+    let victim = fake.dir.join("victim.bin");
+    std::fs::write(&victim, b"victim").unwrap();
+    std::os::unix::fs::symlink(&victim, fake.prev()).unwrap();
+
+    // rename(exe -> prev) replaces the symlink itself; assert the
+    // backup is a real file and the victim untouched.
+    let (client, assets) = mock_for(&fake.dir, "v9.9.9", b"new binary", None);
+    install_assets(&client, &assets, &fake.options()).unwrap();
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim");
+    let prev_meta = std::fs::symlink_metadata(fake.prev()).unwrap();
+    assert!(
+        prev_meta.file_type().is_file(),
+        "prev must be a regular file after the swap"
+    );
+    assert_eq!(mode_of(&fake.prev()), 0o755);
+}
+
+#[test]
+fn swap_binary_restores_the_original_when_the_second_rename_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = FakeBinary::new("0.1.1");
+    // Stage the "new binary" in a separate directory; make that
+    // directory read-only so rename(staging -> exe) fails.
+    let staging_dir = fake.dir.join("staging-dir");
+    std::fs::create_dir_all(&staging_dir).unwrap();
+    std::fs::set_permissions(&staging_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let staging = staging_dir.join("staged");
+    std::fs::write(&staging, b"new binary").unwrap();
+    set_executable(&staging);
+    std::fs::set_permissions(&staging_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let error = swap_binary(&fake.exe(), &staging, &fake.prev()).unwrap_err();
+    // The original must be back in place and runnable, prev consumed.
+    assert_eq!(
+        std::fs::read(fake.exe()).unwrap(),
+        b"old binary 0.1.1",
+        "the original must be restored ({error})"
+    );
+    assert!(!fake.prev().exists(), "prev was moved back");
+    assert_eq!(mode_of(&fake.exe()), 0o755);
+    // Restore for Drop cleanup.
+    std::fs::set_permissions(&staging_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 }

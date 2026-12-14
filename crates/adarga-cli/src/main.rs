@@ -156,10 +156,12 @@ enum Commands {
         /// Output format for --check: text or json.
         #[arg(long, default_value = "text")]
         format: String,
-        /// Install this release tag (e.g. v0.2.0) instead of the latest.
+        /// Install this release tag (e.g. v0.2.0) instead of the
+        /// latest; this may install an older version (a downgrade).
         #[arg(long)]
         version: Option<String>,
-        /// Restore the previous binary kept as adarga.prev.
+        /// Swap the current binary with the previously saved
+        /// adarga.prev; running --undo twice toggles back and forth.
         #[arg(long, conflicts_with_all = ["check", "version"])]
         undo: bool,
     },
