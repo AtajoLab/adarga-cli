@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "adarga-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "adarga-core",
  "anyhow",
@@ -28,7 +28,7 @@ dependencies = [
 
 [[package]]
 name = "adarga-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "include_dir",
  "libc",
