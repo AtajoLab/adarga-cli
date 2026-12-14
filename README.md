@@ -79,6 +79,68 @@ Static musl binaries for `x86_64` and `aarch64`, `.deb` packages and a
 image is published to `ghcr.io/atajolab/adarga-cli`. See
 [Releases](#releases) below.
 
+## Update
+
+`adarga` can update itself from the GitHub releases. Three commands:
+
+```sh
+adarga update --check   # report only: current and latest version
+adarga update           # download, verify and replace the running binary
+adarga update --undo    # restore the previous binary (kept as adarga.prev)
+```
+
+`adarga update` asks the GitHub API for the latest published release of
+`AtajoLab/adarga-cli`, compares it with the running version and, when
+newer, downloads the binary for this platform (Linux `x86_64` or
+`aarch64`, the same assets and URLs as `install.sh`), verifies it against
+the release `SHA256SUMS` and replaces the running executable atomically:
+the new binary is written to a temporary file in the same directory,
+made executable (`0755`) and renamed over the old one, which is kept as
+`adarga.prev` next to it. A failed download, checksum mismatch or rename
+never breaks the running binary and leaves no temporary files behind.
+Updating a binary in a system location such as `/usr/local/bin` requires
+root: run `sudo adarga update`. `--check` exits `0` when up to date,
+`10` when a newer version exists and `1` on error; `--format json` prints
+`{"current": "...", "latest": "...", "update_available": true}` and
+`--version <tag>` installs a specific release instead of the latest
+(which may be an older version: a deliberate downgrade). `--undo` swaps
+the current binary with `adarga.prev`, so running it twice toggles back
+and forth.
+
+Integrity note: the update trusts the GitHub release origin only. The
+binary and its `SHA256SUMS` come from the same release over HTTPS to
+`github.com`/`api.github.com`, and no signatures are verified, so a
+compromised release could serve a matching malicious pair — the trust
+anchor is this repository's GitHub origin.
+
+`update` needs network access; every call has a 10 second timeout, so an
+offline server gets one clear error line and exit code `1` — never a
+hang or a stack trace. The other commands (`audit`, `apply`, `verify`,
+`rollback`, `report`, `rules`) never touch the network.
+
+### New-version notice
+
+`adarga doctor` shows a notice line when a newer release exists:
+
+```
+Update available: 0.2.0 (run: sudo adarga update)
+```
+
+To keep runs fast and offline-safe, the check runs at most once every
+24 hours and caches the result in `<state-root>/update-check.json`
+(world-readable; it contains only the latest version and the check
+time). It is bounded to 3 seconds and never fails the command. Disable
+either with the `ADARGA_NO_UPDATE_CHECK=1` environment variable or in
+the configuration:
+
+```toml
+[update]
+check = false
+```
+
+(For tests, `ADARGA_RELEASE_API_URL` and `ADARGA_RELEASE_DOWNLOAD_URL`
+override the GitHub endpoints; they are not meant for production use.)
+
 ## Quick start
 
 ```sh

@@ -14,6 +14,7 @@ use clap_complete::{generate, Shell};
 use include_dir::{include_dir, Dir};
 
 mod doctor;
+mod update;
 
 /// Rules embedded at build time (adding a rule needs no Rust change).
 static EMBEDDED_RULES: Dir = include_dir!("$CARGO_MANIFEST_DIR/rules");
@@ -140,6 +141,29 @@ enum Commands {
         /// Write the report to this path instead of stdout.
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// Update the adarga binary from the GitHub releases.
+    ///
+    /// Checks the latest published release of AtajoLab/adarga-cli,
+    /// downloads the binary for this platform, verifies it against the
+    /// release SHA256SUMS and replaces the running executable
+    /// atomically, keeping the previous one as `adarga.prev`. Needs
+    /// network access; every call has a 10 second timeout.
+    Update {
+        /// Only report the latest version; never change anything.
+        #[arg(long)]
+        check: bool,
+        /// Output format for --check: text or json.
+        #[arg(long, default_value = "text")]
+        format: String,
+        /// Install this release tag (e.g. v0.2.0) instead of the
+        /// latest; this may install an older version (a downgrade).
+        #[arg(long)]
+        version: Option<String>,
+        /// Swap the current binary with the previously saved
+        /// adarga.prev; running --undo twice toggles back and forth.
+        #[arg(long, conflicts_with_all = ["check", "version"])]
+        undo: bool,
     },
     /// Inspect the embedded rules and profiles.
     Rules {
@@ -469,6 +493,20 @@ fn run(cli: &Cli) -> Result<i32> {
             let system = adarga_core::RealSystem::new();
             let items = doctor::collect(&system);
             doctor::print_report(&items, format).map_err(anyhow::Error::msg)?;
+            // New-version notice: cached (24h), bounded (3s), never
+            // fails this command. Plain line; the critical commands never
+            // run this check.
+            let config = load_config_table(&system, DEFAULT_CONFIG_PATH)
+                .context("loading host configuration")?;
+            if let Some(line) =
+                update::check_cached(&PathBuf::from(&cli.state_root), &config).line()
+            {
+                if format == "json" {
+                    eprintln!("{line}");
+                } else {
+                    println!("{line}");
+                }
+            }
             Ok(EXIT_OK)
         }
         Commands::Audit {
@@ -672,6 +710,17 @@ fn run(cli: &Cli) -> Result<i32> {
             }
             Ok(EXIT_OK)
         }
+        Commands::Update {
+            check,
+            format,
+            version,
+            undo,
+        } => Ok(update::run_command(update::UpdateOptions {
+            check: *check,
+            format: format.clone(),
+            version: version.clone(),
+            undo: *undo,
+        })),
         Commands::Rules { subcommand } => {
             let workspace = load_workspace(None, None)?;
             match subcommand {
