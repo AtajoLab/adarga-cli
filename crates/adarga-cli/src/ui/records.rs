@@ -65,36 +65,59 @@ pub fn record_table(records: &[RuleRecord], ctx: &RenderContext) -> String {
     table.trim_fmt()
 }
 
-/// One-line status summary with consistent wording across commands.
+/// One-line status summary with consistent, friendly wording (S20):
+/// an attention headline followed by the per-status breakdown.
 pub fn status_summary_line(counts: &StatusCounts, ctx: &RenderContext) -> String {
-    let mut parts = Vec::new();
     let p = &ctx.palette;
+    let sym = ctx.symbols;
+    let total = counts.pass + counts.fixed + counts.failed + counts.skipped + counts.error;
+    let attention = counts.failed + counts.error;
+    let mut parts = Vec::new();
     if counts.pass > 0 {
-        parts.push(p.good(format!("{} pass", counts.pass)));
+        parts.push(p.good(format!("{} {} pass", sym.ok(), counts.pass)));
     }
     if counts.fixed > 0 {
-        parts.push(p.good(format!("{} fixed", counts.fixed)));
+        parts.push(p.good(format!("{} {} fixed", sym.ok(), counts.fixed)));
     }
     if counts.failed > 0 {
-        parts.push(p.bad(format!("{} fail", counts.failed)));
+        parts.push(p.bad(format!("{} {} fail", sym.bad(), counts.failed)));
     }
     if counts.error > 0 {
-        parts.push(p.bad(format!("{} error", counts.error)));
+        parts.push(p.bad(format!("{} {} error", sym.bad(), counts.error)));
     }
     if counts.skipped > 0 {
-        parts.push(p.warn(format!("{} skipped", counts.skipped)));
+        parts.push(p.warn(format!("{} {} skipped", sym.warn(), counts.skipped)));
     }
     if counts.planned > 0 {
-        parts.push(p.warn(format!("{} planned", counts.planned)));
+        parts.push(p.warn(format!("{} {} planned", sym.pointer(), counts.planned)));
     }
+    let breakdown = if parts.is_empty() {
+        p.dim("no rules").to_string()
+    } else {
+        parts.join(p.dim(format!(" {} ", sym.dot())).as_str())
+    };
+    let headline = if total == 0 {
+        p.dim("no rules to check").to_string()
+    } else if attention > 0 {
+        p.bad(format!(
+            "{} {attention} of {total} rules need attention",
+            sym.bad()
+        ))
+    } else if counts.skipped > 0 {
+        p.warn(format!(
+            "{} no failures — {} of {total} rules skipped",
+            sym.warn(),
+            counts.skipped
+        ))
+    } else {
+        p.good(format!("{} all {total} rules look good", sym.ok()))
+    };
     format!(
-        "{} {}",
+        "{} {}{} {}",
         p.heading("Summary:"),
-        if parts.is_empty() {
-            p.dim("no rules").to_string()
-        } else {
-            parts.join(p.dim(" · ").as_str())
-        }
+        headline,
+        p.dim(format!(" {} ", sym.dot())),
+        breakdown
     )
 }
 
@@ -116,25 +139,22 @@ pub fn fix_hint(
     }
     let p = &ctx.palette;
     let mut lines = Vec::new();
-    if only.is_empty() {
-        lines.push(format!(
-            "{} {}",
-            p.heading("Next step:"),
-            p.accent(format!(
-                "adarga apply --profile {profile} --only {}",
-                failed.join(" ")
-            ))
-        ));
+    let cmd = if only.is_empty() {
+        format!(
+            "adarga apply --profile {profile} --only {}",
+            failed.join(" ")
+        )
     } else {
-        lines.push(format!(
-            "{} {}",
-            p.heading("Next step:"),
-            p.accent(format!(
-                "adarga apply --profile {profile} --only {}",
-                only.join(" ")
-            ))
-        ));
-    }
+        format!("adarga apply --profile {profile} --only {}", only.join(" "))
+    };
+    // Keep the hint readable: when the command would run long, point at
+    // the interactive flow instead of an oversized command line.
+    let cmd = if cmd.chars().count() > 70 {
+        format!("adarga apply --profile {profile}")
+    } else {
+        cmd
+    };
+    lines.push(format!("{} {}", p.heading("Next step:"), p.accent(cmd)));
     lines.push(p.dim("Preview the changes first with `adarga apply --dry-run`."));
     lines.join("\n")
 }

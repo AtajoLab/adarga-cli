@@ -13,6 +13,95 @@ use std::io::IsTerminal;
 use adarga_core::RuleStatus;
 use owo_colors::OwoColorize;
 
+/// How much colour the terminal supports; degrades gracefully (S22).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColourSupport {
+    TrueColour,
+    TwoFiftySix,
+    None,
+}
+
+impl ColourSupport {
+    /// Detect from the environment: `NO_COLOR` wins, then
+    /// `supports-color`'s stdout probe.
+    pub fn detect() -> Self {
+        if no_color_requested() {
+            return ColourSupport::None;
+        }
+        match supports_color::on(supports_color::Stream::Stdout) {
+            Some(level) if level.has_16m => ColourSupport::TrueColour,
+            Some(level) if level.has_basic => ColourSupport::TwoFiftySix,
+            _ => ColourSupport::None,
+        }
+    }
+}
+
+/// Terminal symbols with an ASCII fallback (S20): the marker set is
+/// limited to glyphs that render in any UTF-8 terminal; `plain`
+/// variants cover non-UTF-8 locales.
+#[derive(Debug, Clone, Copy)]
+pub struct Symbols {
+    pub unicode: bool,
+}
+
+impl Symbols {
+    /// Detect from the environment: non-UTF-8 locales get ASCII.
+    pub fn detect() -> Self {
+        let unicode = std::env::var("LANG")
+            .map(|l| l.to_lowercase().contains("utf-8") || l.to_lowercase().contains("utf8"))
+            .unwrap_or(true)
+            && std::env::var("LC_ALL")
+                .map(|l| l.is_empty() || l.to_lowercase().contains("utf"))
+                .unwrap_or(true);
+        Self { unicode }
+    }
+
+    pub fn plain() -> Self {
+        Self { unicode: false }
+    }
+
+    /// Success marker: check or plus.
+    pub fn ok(&self) -> &'static str {
+        if self.unicode {
+            "✔"
+        } else {
+            "+"
+        }
+    }
+
+    /// Failure marker: cross or x.
+    pub fn bad(&self) -> &'static str {
+        if self.unicode {
+            "✖"
+        } else {
+            "x"
+        }
+    }
+
+    /// Warning marker: exclamation (safe in every terminal).
+    pub fn warn(&self) -> &'static str {
+        "!"
+    }
+
+    /// Bullet / pointer: › or >.
+    pub fn pointer(&self) -> &'static str {
+        if self.unicode {
+            "›"
+        } else {
+            ">"
+        }
+    }
+
+    /// Neutral dot separator: · or |.
+    pub fn dot(&self) -> &'static str {
+        if self.unicode {
+            "·"
+        } else {
+            "|"
+        }
+    }
+}
+
 pub mod records;
 pub mod views;
 
@@ -32,10 +121,13 @@ pub struct Palette {
 
 impl Palette {
     /// Decide from the real stdout: colour only on a TTY without
-    /// `NO_COLOR`.
+    /// `NO_COLOR`. The level itself (truecolour / 256 / none, S22) is
+    /// exposed through [ColourSupport]; the plain palette uses the
+    /// standard 16 ANSI colours, which every level renders.
     pub fn detect() -> Self {
         Self {
-            color: std::io::stdout().is_terminal() && !no_color_requested(),
+            color: std::io::stdout().is_terminal()
+                && ColourSupport::detect() != ColourSupport::None,
         }
     }
 
@@ -124,10 +216,12 @@ pub fn status_label(status: RuleStatus) -> &'static str {
     }
 }
 
-/// Everything a plain view needs: target width and the colour palette.
+/// Everything a plain view needs: target width, the colour palette and
+/// the symbol set.
 #[derive(Debug, Clone, Copy)]
 pub struct RenderContext {
     pub palette: Palette,
+    pub symbols: Symbols,
     /// Maximum line width the views may use; 80 when piped so scripts and
     /// `cat`ed logs stay readable.
     pub width: u16,
@@ -145,7 +239,13 @@ impl RenderContext {
     pub fn detect() -> Self {
         let palette = Palette::detect();
         if !palette.enabled() {
-            return Self::plain();
+            // Piped: no colours and the 80-column width, but the symbol
+            // set still follows the locale (UTF-8 pipes render fine).
+            return Self {
+                palette,
+                symbols: Symbols::detect(),
+                width: FALLBACK_WIDTH,
+            };
         }
         let width = crossterm::terminal::size()
             .map(|(w, _)| w.min(MAX_WIDTH))
@@ -156,6 +256,7 @@ impl RenderContext {
     pub(crate) fn plain() -> Self {
         Self {
             palette: Palette::plain(),
+            symbols: Symbols::plain(),
             width: FALLBACK_WIDTH,
         }
     }
@@ -163,6 +264,7 @@ impl RenderContext {
     pub(crate) fn with_width(palette: Palette, width: u16) -> Self {
         Self {
             palette,
+            symbols: Symbols::detect(),
             width: width.clamp(40, MAX_WIDTH),
         }
     }

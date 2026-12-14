@@ -51,12 +51,31 @@ pub fn doctor_report(items: &[DoctorItem], ctx: &RenderContext) -> String {
         .iter()
         .any(|item| item.label == "Running as root" && item.value == "yes");
     out.push('\n');
+    let p = &ctx.palette;
+    let sym = ctx.symbols;
+    let missing = tools.len() - present;
+    let coverage = if tools.is_empty() {
+        p.dim("no tools probed").to_string()
+    } else if missing == 0 {
+        p.good(format!("{} every hardening tool is present", sym.ok()))
+    } else {
+        p.warn(format!(
+            "{} {} of {} hardening tools present",
+            sym.warn(),
+            present,
+            tools.len()
+        ))
+    };
     out.push_str(&format!(
-        "{} {} of {} hardening tools present · running {}root\n",
+        "{} {}{} {}\n",
         p.heading("Summary:"),
-        present,
-        tools.len(),
-        if is_root { "" } else { "without " }
+        coverage,
+        p.dim(format!(" {} ", sym.dot())),
+        if is_root {
+            p.good("running as root")
+        } else {
+            p.warn("running without root")
+        }
     ));
     out.push_str(&next_step_hint(is_root, p));
     out
@@ -251,15 +270,16 @@ pub fn rollback_results(
         .filter(|(_, o, _)| matches!(o, RollbackOutcome::NothingToDo))
         .count();
     let p = &ctx.palette;
+    let sym = ctx.symbols;
     let mut parts = Vec::new();
     if reverted > 0 {
-        parts.push(p.good(format!("{reverted} reverted")));
+        parts.push(p.good(format!("{} {reverted} reverted", sym.ok())));
     }
     if partial > 0 {
-        parts.push(p.warn(format!("{partial} partially reverted")));
+        parts.push(p.warn(format!("{} {partial} partially reverted", sym.warn())));
     }
     if nothing > 0 {
-        parts.push(p.dim(format!("{nothing} nothing to do")));
+        parts.push(p.dim(format!("{} {nothing} nothing to do", sym.pointer())));
     }
     out.push_str(&format!(
         "{} {}\n",
@@ -267,7 +287,7 @@ pub fn rollback_results(
         if parts.is_empty() {
             p.dim("no rules").to_string()
         } else {
-            parts.join(p.dim(" · ").as_str())
+            parts.join(p.dim(format!(" {} ", ctx.symbols.dot())).as_str())
         }
     ));
     out
@@ -303,7 +323,7 @@ mod tests {
         assert!(out.contains("ufw"));
         assert!(out.contains("Summary:"));
         assert!(out.contains("1 of 2 hardening tools present"));
-        assert!(out.contains("running root"));
+        assert!(out.contains("running as root"));
         assert!(out.contains("Next step: adarga audit --profile base"));
         // Key/value alignment: the value column starts at the same offset.
         let os = out

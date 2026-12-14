@@ -5,8 +5,8 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use adarga_core::{
-    audit, latest_run_dir, load_config_table, render_run, rollback, run_dir, selected_rule_ids,
-    Profile, ResolvedProfile, Rule, RuleStatus,
+    latest_run_dir, load_config_table, render_run, rollback, run_dir, selected_rule_ids, Profile,
+    ResolvedProfile, Rule, RuleStatus,
 };
 use anyhow::{anyhow, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
@@ -14,6 +14,7 @@ use clap_complete::{generate, Shell};
 use include_dir::{include_dir, Dir};
 
 mod doctor;
+mod tui;
 mod ui;
 
 /// Rules embedded at build time (adding a rule needs no Rust change).
@@ -47,7 +48,7 @@ struct Cli {
     #[arg(long, global = true)]
     verbose: bool,
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
@@ -150,6 +151,8 @@ enum Commands {
         #[command(subcommand)]
         subcommand: RulesCommands,
     },
+    /// Open the full-screen panel (same as running `adarga` alone).
+    Tui,
     /// Generate shell completion for the given shell.
     Completion { shell: Shell },
 }
@@ -301,10 +304,50 @@ fn checklist_items(records: &[&adarga_core::RuleRecord], palette: &ui::Palette) 
         .collect()
 }
 
+/// Run an audit with a friendly gerund progress line when the output is a
+/// TTY ("Checking ssh.hardening"); silent when piped (S5, S20).
+fn audit_with_progress_bar(
+    system: &adarga_core::RealSystem,
+    rules: &[Rule],
+    profile: &ResolvedProfile,
+    config: &toml::Table,
+    only: Option<&[String]>,
+) -> Result<adarga_core::AuditOutcome> {
+    let bar = audit_bar();
+    let progress = |event: adarga_core::ProgressEvent| {
+        if let adarga_core::ProgressEvent::PhaseStart { rule_id, .. } = &event {
+            bar.set_message(format!("Checking {rule_id}"));
+        }
+        if let adarga_core::ProgressEvent::RuleDone { .. } = &event {
+            bar.inc(1);
+        }
+    };
+    let outcome =
+        adarga_core::audit_with_progress(system, rules, profile, config, only, Some(&progress))?;
+    bar.finish_and_clear();
+    Ok(outcome)
+}
+
+/// A quiet-until-ticked progress bar for audits.
+fn audit_bar() -> indicatif::ProgressBar {
+    if std::io::stdout().is_terminal() {
+        let bar = indicatif::ProgressBar::new_spinner();
+        bar.set_style(
+            indicatif::ProgressStyle::default_spinner()
+                .template("[{elapsed}] {spinner} {msg}")
+                .expect("valid template"),
+        );
+        bar
+    } else {
+        indicatif::ProgressBar::hidden()
+    }
+}
+
 fn print_audit_outcome(
     outcome: &adarga_core::AuditOutcome,
     format: &str,
     only: &[String],
+    title: &str,
 ) -> Result<()> {
     match format {
         "json" => {
@@ -314,6 +357,19 @@ fn print_audit_outcome(
         }
         "text" => {
             let ctx = ui::RenderContext::detect();
+            if !title.is_empty() {
+                let rule_word = if outcome.records.len() == 1 {
+                    "rule"
+                } else {
+                    "rules"
+                };
+                println!(
+                    "{}",
+                    ctx.palette
+                        .heading(format!("{title} — {} {rule_word}", outcome.records.len()))
+                );
+                println!();
+            }
             println!("{}", ui::records::record_table(&outcome.records, &ctx));
             println!();
             let counts = adarga_core::count_statuses(&outcome.records);
@@ -325,8 +381,7 @@ fn print_audit_outcome(
                 println!();
                 println!("{}", details);
             }
-            let only: Vec<String> = only.to_vec();
-            let hint = ui::records::fix_hint(&outcome.records, &outcome.profile, &only, &ctx);
+            let hint = ui::records::fix_hint(&outcome.records, &outcome.profile, only, &ctx);
             if !hint.is_empty() {
                 println!();
                 println!("{hint}");
@@ -458,17 +513,31 @@ fn main() {
     std::process::exit(code);
 }
 
-/// Consistent error output (S10): one clear sentence on stderr plus a
+/// Consistent error output (S10, S20): one clear coloured sentence on
+/// stderr, the root cause in one line when the chain is deeper, and a
 /// hint; the full chain only with `--verbose`.
 fn print_error(error: &anyhow::Error, verbose: bool) {
+    let palette = ui::Palette::detect();
     if verbose {
-        eprintln!("error: {error:?}");
+        eprintln!("{}", palette.bad(format!("error: {error:?}")));
         return;
     }
-    eprintln!("error: {error}");
+    eprintln!("{}", palette.bad(format!("error: {error}")));
+    // The root cause, when the chain is deeper than the headline.
+    let root = error
+        .chain()
+        .last()
+        .map(|c| c.to_string())
+        .filter(|root| *root != error.to_string());
+    if let Some(root) = root {
+        eprintln!("{}", palette.dim(format!("cause: {root}")));
+    }
     match error_hint(error) {
-        Some(hint) => eprintln!("hint: {hint}"),
-        None => eprintln!("hint: re-run with --verbose for the full error chain"),
+        Some(hint) => eprintln!("{}", palette.accent(format!("hint: {hint}"))),
+        None => eprintln!(
+            "{}",
+            palette.dim("hint: re-run with --verbose for the full error chain")
+        ),
     }
 }
 
@@ -502,7 +571,24 @@ fn error_hint(error: &anyhow::Error) -> Option<String> {
 }
 
 fn run(cli: &Cli) -> Result<i32> {
-    match &cli.command {
+    let command = match &cli.command {
+        Some(command) => command,
+        None => {
+            // `adarga` with no arguments opens the panel (S3); without a
+            // TTY fall back to the help text with a hint.
+            if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+                let (app, profile) = load_tui_context(None, None)?;
+                tui::run(app, profile).map_err(anyhow::Error::msg)?;
+                return Ok(EXIT_OK);
+            }
+            let mut cmd = Cli::command();
+            cmd.print_help()
+                .context("printing help after no-tty fallback")?;
+            eprintln!("\nNo terminal available for the panel; use `adarga audit` and friends for scriptable output.");
+            return Ok(EXIT_INTERNAL);
+        }
+    };
+    match command {
         Commands::Doctor { format } => {
             let system = adarga_core::RealSystem::new();
             let items = doctor::collect(&system);
@@ -520,14 +606,14 @@ fn run(cli: &Cli) -> Result<i32> {
             let resolved = resolve_profile(&workspace, profile)?;
             let system = adarga_core::RealSystem::new();
             let only_opt = (!only.is_empty()).then(|| only.clone());
-            let outcome = audit(
+            let outcome = audit_with_progress_bar(
                 &system,
                 &workspace.rules,
                 &resolved,
                 &workspace.config,
                 only_opt.as_deref(),
             )?;
-            print_audit_outcome(&outcome, format, only)?;
+            print_audit_outcome(&outcome, format, only, profile)?;
             Ok(if outcome.all_passed() {
                 EXIT_OK
             } else {
@@ -549,14 +635,19 @@ fn run(cli: &Cli) -> Result<i32> {
 
             // Always audit first: the checklist and the plan are built from
             // the audit, never applied blindly.
-            let audit_outcome = audit(
+            let audit_outcome = audit_with_progress_bar(
                 &system,
                 &workspace.rules,
                 &resolved,
                 &workspace.config,
                 (!only.is_empty()).then(|| only.clone()).as_deref(),
             )?;
-            print_audit_outcome(&audit_outcome, "text", only)?;
+            print_audit_outcome(
+                &audit_outcome,
+                "text",
+                only,
+                &format!("adarga audit — profile `{profile}`"),
+            )?;
             let non_compliant = audit_outcome.non_compliant();
             if non_compliant.is_empty() {
                 println!("All rules are compliant. Nothing to apply.");
@@ -691,14 +782,19 @@ fn run(cli: &Cli) -> Result<i32> {
                 println!("No previous apply runs recorded; nothing to verify.");
                 return Ok(EXIT_OK);
             }
-            let outcome = audit(
+            let outcome = audit_with_progress_bar(
                 &system,
                 &workspace.rules,
                 &resolved,
                 &workspace.config,
                 Some(&only),
             )?;
-            print_audit_outcome(&outcome, format, &[])?;
+            print_audit_outcome(
+                &outcome,
+                format,
+                &[],
+                &format!("adarga verify — profile `{profile}` (rules applied by previous runs)"),
+            )?;
             Ok(if outcome.all_passed() {
                 EXIT_OK
             } else {
@@ -782,7 +878,29 @@ fn run(cli: &Cli) -> Result<i32> {
             );
             Ok(EXIT_OK)
         }
+        Commands::Tui => {
+            let (app, profile) = load_tui_context(None, None)?;
+            tui::run(app, profile).map_err(anyhow::Error::msg)?;
+            Ok(EXIT_OK)
+        }
     }
+}
+
+/// Load the workspace and build the panel's engine context.
+fn load_tui_context(
+    rules_dir: Option<&Path>,
+    config: Option<&Path>,
+) -> Result<(tui::EngineContext, String)> {
+    let workspace = load_workspace(rules_dir, config)?;
+    let resolved = resolve_profile(&workspace, "base")?;
+    let profile = resolved.name.clone();
+    let ctx = tui::EngineContext::new(
+        workspace.rules,
+        resolved,
+        workspace.config,
+        DEFAULT_STATE_ROOT.to_string(),
+    );
+    Ok((ctx, profile))
 }
 
 /// Rule ids applied (fixed or failed) by the latest runs, newest first,
@@ -1206,7 +1324,7 @@ type = "swap_report"
             warnings: Vec::new(),
             rollback_supported: true,
         };
-        let records = vec![
+        let records = [
             make("ssh.hardening", "SSH hardening", "high", "op.acc.6"),
             make("banner.legal", "Legal banner", "low", ""),
             make("ssh.other", "SSH other", "medium", ""),

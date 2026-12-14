@@ -20,6 +20,7 @@ dependencies = [
  "ratatui",
  "serde",
  "serde_json",
+ "supports-color 3.0.2",
  "toml",
  "tracing",
  "tracing-subscriber",
