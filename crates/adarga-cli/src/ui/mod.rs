@@ -56,6 +56,8 @@ impl Symbols {
         Self { unicode }
     }
 
+    /// Deterministic ASCII symbols for tests.
+    #[cfg(test)]
     pub fn plain() -> Self {
         Self { unicode: false }
     }
@@ -132,6 +134,7 @@ impl Palette {
     }
 
     /// Force colour off (tests, non-TTY).
+    #[cfg(test)]
     pub(crate) fn plain() -> Self {
         Self { color: false }
     }
@@ -250,9 +253,14 @@ impl RenderContext {
         let width = crossterm::terminal::size()
             .map(|(w, _)| w.min(MAX_WIDTH))
             .unwrap_or(FALLBACK_WIDTH);
-        Self::with_width(palette, width)
+        Self {
+            palette,
+            symbols: Symbols::detect(),
+            width: width.clamp(40, MAX_WIDTH),
+        }
     }
 
+    #[cfg(test)]
     pub(crate) fn plain() -> Self {
         Self {
             palette: Palette::plain(),
@@ -261,6 +269,7 @@ impl RenderContext {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn with_width(palette: Palette, width: u16) -> Self {
         Self {
             palette,

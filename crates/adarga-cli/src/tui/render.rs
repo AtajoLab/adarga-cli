@@ -37,6 +37,7 @@ impl PanelStyle {
     }
 
     /// Deterministic full-featured style for tests.
+    #[cfg(test)]
     pub fn full() -> Self {
         Self {
             color: true,
