@@ -43,6 +43,10 @@ pub const ENV_API_URL: &str = "ADARGA_RELEASE_API_URL";
 /// such); mirrors the `releases/latest/download` base used by
 /// `install.sh`.
 pub const ENV_DOWNLOAD_URL: &str = "ADARGA_RELEASE_DOWNLOAD_URL";
+/// Test-only override for the executable adarga updates (documented as
+/// such); unset in production, where the running binary itself is the
+/// target.
+pub const ENV_CURRENT_EXE: &str = "ADARGA_CURRENT_EXE";
 /// Set to `1` to disable the background new-version notice.
 pub const ENV_NO_UPDATE_CHECK: &str = "ADARGA_NO_UPDATE_CHECK";
 
@@ -175,7 +179,12 @@ pub struct InstallOptions {
 
 impl Default for InstallOptions {
     fn default() -> Self {
-        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("adarga"));
+        // Production target: the running binary itself. The test-only
+        // ADARGA_CURRENT_EXE override redirects it to a sandbox copy.
+        let exe = std::env::var_os(ENV_CURRENT_EXE)
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_exe().ok())
+            .unwrap_or_else(|| PathBuf::from("adarga"));
         let prev = prev_path(&exe);
         InstallOptions { exe, prev }
     }
@@ -336,30 +345,27 @@ fn ensure_writable(exe: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Whether the current user may write this file (root always may).
+/// Whether the current user may write this file. Uses `access(2)`, not
+/// an open probe: opening a *running* executable for writing fails with
+/// ETXTBSY even with permission, and the update itself only ever renames
+/// over the file.
 fn writable(path: &Path) -> bool {
-    if unsafe { libc::geteuid() } == 0 {
-        return true;
-    }
-    std::fs::OpenOptions::new().write(true).open(path).is_ok()
+    use std::ffi::CString;
+    let Ok(cpath) = CString::new(path.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    // SAFETY: cpath is a valid NUL-terminated string; access only reads it.
+    unsafe { libc::access(cpath.as_ptr(), libc::W_OK) == 0 }
 }
 
-/// Whether the current user may create files in this directory (root
-/// always may). Probed by creating and removing a uniquely named file.
+/// Whether the current user may create files in this directory.
 fn writable_dir(dir: &Path) -> bool {
-    if unsafe { libc::geteuid() } == 0 {
-        return true;
-    }
-    let probe = dir.join(format!(".adarga-write-probe-{}", std::process::id()));
-    let created = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-        .is_ok();
-    if created {
-        let _ = std::fs::remove_file(&probe);
-    }
-    created
+    use std::ffi::CString;
+    let Ok(cdir) = CString::new(dir.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    // SAFETY: cdir is a valid NUL-terminated string; access only reads it.
+    unsafe { libc::access(cdir.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
 }
 
 /// Write `data` to a unique 0755 temp file in `exe`'s directory.

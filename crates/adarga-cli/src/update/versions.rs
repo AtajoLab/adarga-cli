@@ -9,7 +9,7 @@
 use std::cmp::Ordering;
 use std::fmt;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 
 /// One pre-release identifier (`rc`, `1`, ...).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,9 +60,9 @@ impl Version {
             anyhow!("invalid version tag `{input}` (expected vX.Y.Z with an optional - prerelease)")
         };
         let mut numbers = core.split('.');
-        let major = numbers.next().context("missing major version")?;
-        let minor = numbers.next().context("missing minor version")?;
-        let patch = numbers.next().context("missing patch version")?;
+        let major = numbers.next().ok_or_else(invalid)?;
+        let minor = numbers.next().ok_or_else(invalid)?;
+        let patch = numbers.next().ok_or_else(invalid)?;
         if numbers.next().is_some() {
             return Err(invalid());
         }
