@@ -217,7 +217,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, style: &PanelStyle) {
     frame.render_widget(header, header_area);
 
     let [nav_area, content] =
-        Layout::horizontal([Constraint::Length(16), Constraint::Min(0)]).areas(body);
+        Layout::horizontal([Constraint::Length(19), Constraint::Min(0)]).areas(body);
     draw_nav(frame, app, nav_area, style);
 
     match &app.screen {

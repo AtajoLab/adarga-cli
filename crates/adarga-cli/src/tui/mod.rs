@@ -307,19 +307,23 @@ mod tests {
         App::new(overview, rules, runs, "base".to_string())
     }
 
-    /// Helper: render `app` once on an 80x24 TestBackend and return the
-    /// drawn text.
+    /// Helper: render `app` once on a TestBackend and return the drawn
+    /// text, one line per buffer row.
     fn render_to_text(app: &mut App, width: u16, height: u16) -> String {
         let mut terminal = ratatui::Terminal::new(TestBackend::new(width, height)).unwrap();
         let frame = terminal
             .draw(|f| render::draw(f, app, &render::PanelStyle::full()))
             .unwrap();
-        frame
-            .buffer
-            .content
-            .iter()
-            .map(|cell| cell.symbol().to_string())
-            .collect()
+        let mut lines = Vec::new();
+        for row in 0..height {
+            let mut line = String::new();
+            for col in 0..width {
+                let cell = frame.buffer.cell((col, row));
+                line.push_str(cell.map_or("", |c| c.symbol()));
+            }
+            lines.push(line.trim_end().to_string());
+        }
+        lines.join("\n")
     }
 
     /// Smoke test (S15): every screen's view-model renders without
@@ -393,5 +397,33 @@ mod tests {
                 "{screen:?} footer missing quit hint"
             );
         }
+    }
+
+    /// Documentation capture (S16, S23): renders the main screens to
+    /// text files under `docs/screens/` when run with
+    /// `ADARGA_CAPTURE_SCREENS=1`. A normal test run never writes into
+    /// the repository.
+    #[test]
+    fn capture_screens_for_docs() {
+        if std::env::var("ADARGA_CAPTURE_SCREENS").is_err() {
+            return;
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/screens");
+        std::fs::create_dir_all(&root).expect("create docs/screens");
+        let write = |name: &str, screen: Screen, width: u16, height: u16| {
+            let mut app = fixture_app();
+            app.screen = screen;
+            let text = render_to_text(&mut app, width, height);
+            std::fs::write(root.join(name), text).expect("write screen capture");
+        };
+        write("overview.txt", Screen::Overview, 100, 28);
+        write("rules.txt", Screen::Rules, 100, 28);
+        write(
+            "rule-details.txt",
+            Screen::Details("ssh.hardening".to_string()),
+            100,
+            28,
+        );
+        write("runs.txt", Screen::Runs, 100, 28);
     }
 }

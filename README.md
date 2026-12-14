@@ -73,6 +73,7 @@ image is published to `ghcr.io/atajolab/adarga-cli`. See
 ## Quick start
 
 ```sh
+adarga                          # full-screen panel (audits, applies, rollbacks interactively)
 adarga doctor                    # what kind of host is this?
 adarga audit                     # what is non-compliant? (exit 1 if any rule fails)
 adarga apply --dry-run           # what would change? nothing is written
@@ -90,14 +91,95 @@ adarga rollback --run <run-id>   # undo a run's file changes
 
 1. It runs the audit of the profile first.
 2. It shows the non-compliant rules as a multi-select checklist (rule id,
-   title, severity, ENS/CIS reference) — already-compliant rules are listed
-   separately and are not selectable.
-3. It applies only the confirmed selection, journals the changes, and
-   re-verifies each rule.
+   title, severity, ENS reference), sorted by category so related rules
+   cluster. Every result is colour-coded and ends with a summary line
+   and the exact next command to run.
+3. It applies only the confirmed selection, showing live per-rule
+   progress (plan → act → verify) while the engine runs, then a result
+   table. Rule changes are journalled and each applied rule is re-verified.
 4. When stdin is not a TTY, the command degrades cleanly: it prints the
    non-compliant rules and exits, telling you to pass `--only <rule-id>`
    (repeatable) or `--yes`. `--dry-run` skips the selection entirely and
    prints the plan.
+
+## Terminal experience
+
+adarga is a **hybrid terminal tool**: every command keeps a plain,
+script-friendly text interface, and running `adarga` with no arguments
+(or `adarga tui`) opens a full-screen panel that drives the same engine.
+Nothing the panel does is a mock — audits, applies and rollbacks run
+against the real system, on a background thread, with live progress.
+
+Non-interactive behaviour is unchanged: `adarga audit --format json`,
+`adarga apply --only <id>`, `adarga apply --yes` and
+`adarga report --format json|html` keep the same flags, exit codes and
+machine-readable output as before, and nothing writes to the alternate
+screen buffer unless you open the panel.
+
+### Plain output
+
+Every command prints tables and key/value sections with consistent
+formatting:
+
+- **Palette** — green for pass/success, red for fail/error, yellow for
+  warning/skip, cyan for headings and commands, dim grey for secondary
+  text. Severity is always a coloured label *and* a word (`high`,
+  `medium`, `low`): colour is never the only signal.
+- **Symbols** — `✔` pass/success, `✖` fail, `!` warning, `›` next step,
+  `·` separator. They fall back to ASCII (`+`, `x`, `!`, `>`, `|`) when
+  the locale is not UTF-8.
+- **Summary + next step** — every command ends with a summary line
+  (e.g. `✖ 9 of 16 rules need attention · ✖ 9 fail · ✔ 2 pass · ! 5 skipped`)
+  and the exact next command to run.
+- **Progress** — audits and applies show a live progress line while the
+  engine runs (`Checking ssh.hardening`, `ssh.hardening (applying)`), only
+  on a TTY; piped output stays clean.
+- **Colours** — detected per terminal (truecolour, 256 colours, none) and
+  disabled entirely when `NO_COLOR` is set or stdout is not a TTY.
+- **Errors** — a short coloured sentence, a one-line cause, and a hint
+  naming the command or file to look at. `--verbose` prints the full
+  error chain.
+
+### The panel (adarga / adarga tui)
+
+Screens: **Overview** (host summary, rules by result, last run), **Rules**
+(scrollable list with severity and references, text filter, category
+filter, right-hand detail pane), **Rule details** (description, last
+result, references ENS/CIS/CCN-STIC), **Runs** (recorded runs, rollback a
+run after confirmation), plus an apply flow with live per-rule progress
+and a gauge, empty states, and a help overlay. The layout adapts: rounded
+borders on UTF-8 terminals, plain borders otherwise, and a minimum-size
+message instead of a broken layout below 60x20. The terminal is always
+restored on exit, panic and Ctrl-C.
+
+Keys:
+
+| Key | Action |
+| --- | --- |
+| `1` / `2` / `3` | jump to Overview / Rules / Runs |
+| `↑` `↓` or `j` `k` | move |
+| `a` | audit (Overview) / apply the selection (Rules) |
+| `/` | filter rules by text (`enter` accepts, `esc` clears) |
+| `tab` | cycle the category filter |
+| `space` | select a rule for apply |
+| `enter` | open details / confirm a dialog |
+| `?` | help overlay |
+| `q` or `esc` | go back, then quit |
+
+Text renderings of the main screens are committed under
+[`docs/screens/`](docs/screens/) (regenerate with
+`ADARGA_CAPTURE_SCREENS=1 cargo test -p adarga-cli`); for example the
+Rules screen:
+
+```text
+adarga v0.1.0 · Ubuntu 24.04 LTS · profile `base`
+╭ adarga ─────────╮╭ Rules (2) — 0 selected ────────────────────╮╭ Focused rule ──────────────────╮
+│› Overview  [1]  ││category: all (tab to cycle)                ││Rule        ssh.hardening       │
+│  Rules  [2]     │╰────────────────────────────────────────────╯│Title       OpenSSH server harde│
+│  Runs  [3]      │╭────────────────────────────────────────────╮│Severity    high                │
+│                 ││› [ ] FAIL high  ssh.hardening — OpenSSH     ││Last result FAIL (sshd_config.d │
+│                 ││  [ ] SKIP low   banner.legal — Legal banner ││Remediation available           │
+```
 
 ## Safety model
 
