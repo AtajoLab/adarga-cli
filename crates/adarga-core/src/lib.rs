@@ -8,6 +8,7 @@ pub mod protected;
 pub mod render;
 pub mod report;
 pub mod rule;
+pub mod ssh_access;
 pub mod system;
 
 pub use config::{
@@ -25,8 +26,13 @@ pub use journal::{
 pub use render::{render, render_when, RenderError};
 pub use report::{count_statuses, html_escape, render_run, ReportError, StatusCounts};
 pub use rule::{
-    Action, Apply, Audit, Check, CommandExpect, FailurePolicy, Packages, Refs, Rule, RuleError,
-    Severity, Validate, ValidateMode, RULE_SCHEMA_VERSION,
+    Action, Apply, Audit, Check, CommandExpect, FailurePolicy, Packages, Preflight, Refs, Rule,
+    RuleError, Severity, Validate, ValidateMode, RULE_SCHEMA_VERSION,
+};
+pub use ssh_access::{
+    check_local_requirements, client_key_commands, enforce, install_public_key, sudo_accounts,
+    validate_public_key_line, verification_commands, LocalAccess, PreflightOutcome,
+    SshAccessConfirmation, SshAccessPrompter,
 };
 pub use system::{
     CommandOutput, FileOwner, LockHandle, MockFile, MockSystem, RealSystem, System, SystemError,

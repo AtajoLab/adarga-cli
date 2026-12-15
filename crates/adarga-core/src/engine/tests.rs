@@ -52,6 +52,7 @@ fn opts(only: Option<Vec<String>>, dry_run: bool) -> ApplyOptions {
         dry_run,
         only,
         state_root: STATE_ROOT.to_string(),
+        ssh_access: None,
     }
 }
 
