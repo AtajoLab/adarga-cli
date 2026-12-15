@@ -63,8 +63,6 @@ pub trait SshAccessPrompter {
     fn show(&mut self, text: &str);
     /// Pick one option by index; `None` means the operator cancelled.
     fn choose(&mut self, prompt: &str, options: &[String]) -> Result<Option<usize>, String>;
-    /// Read a free-text line; `None` means the operator cancelled.
-    fn input(&mut self, prompt: &str) -> Result<Option<String>, String>;
     /// Yes/No question; `None` means the operator cancelled.
     fn confirm(&mut self, prompt: &str) -> Result<Option<bool>, String>;
 }
@@ -366,8 +364,8 @@ fn expand_authorized_keys_token(token: &str, account: &str, home: &str) -> Optio
                 Some('h') => expanded.push_str(home),
                 Some('u') => expanded.push_str(account),
                 Some('%') => expanded.push('%'),
-                // Unknown token expansion (e.g. `%U`, `%i`): skip the path
-                // instead of guessing a location.
+                // Unknown token expansion (e.g. `%U`, `%i`): refuse instead of
+                // guessing a location.
                 _ => return None,
             }
         } else {
@@ -381,25 +379,49 @@ fn expand_authorized_keys_token(token: &str, account: &str, home: &str) -> Optio
     }
 }
 
-fn authorized_keys_paths(effective: &EffectiveSshd, account: &str, home: &str) -> Vec<String> {
+/// Resolve the effective `AuthorizedKeysFile` value. An absent directive uses
+/// OpenSSH's real default (`.ssh/authorized_keys` under the home); `none` or
+/// an expansion we cannot resolve fails closed instead of inventing a path.
+fn authorized_keys_paths(
+    effective: &EffectiveSshd,
+    account: &str,
+    home: &str,
+) -> Result<Vec<String>, String> {
+    if effective.authorized_keys_files.is_empty() {
+        return Ok(vec![normalize_path(&format!(
+            "{home}/{DEFAULT_AUTHORIZED_KEYS_FILE}"
+        ))]);
+    }
     let mut paths = Vec::new();
     for token in &effective.authorized_keys_files {
-        if let Some(path) = expand_authorized_keys_token(token, account, home) {
-            if !paths.contains(&path) {
-                paths.push(path);
-            }
+        if token.eq_ignore_ascii_case("none") {
+            return Err(
+                "the effective AuthorizedKeysFile is `none`: OpenSSH accepts no authorized keys file, so key access cannot be verified"
+                    .to_string(),
+            );
+        }
+        let Some(path) = expand_authorized_keys_token(token, account, home) else {
+            return Err(format!(
+                "the effective AuthorizedKeysFile entry `{token}` uses an expansion adarga cannot verify: key access cannot be verified without guessing a path"
+            ));
+        };
+        if !paths.contains(&path) {
+            paths.push(path);
         }
     }
     if paths.is_empty() {
-        paths.push(normalize_path(&format!(
-            "{home}/{DEFAULT_AUTHORIZED_KEYS_FILE}"
-        )));
+        return Err(
+            "the effective AuthorizedKeysFile has no usable entry: key access cannot be verified"
+                .to_string(),
+        );
     }
-    paths
+    Ok(paths)
 }
 
 fn account_has_public_key(system: &dyn System, paths: &[String]) -> bool {
     paths.iter().any(|path| {
+        // A missing or unreadable file simply has no usable key; the check
+        // fails closed and never treats a read error as content to rewrite.
         system
             .read_file(path)
             .map(|content| {
@@ -426,10 +448,41 @@ fn allow_users_param(params: &toml::Table) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn account_allowed(patterns: &[String], account: &str) -> bool {
-    patterns
-        .iter()
-        .any(|pattern| pattern == account || pattern.split('@').next() == Some(account))
+/// How an `AllowUsers` list relates to the selected account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AllowUsersVerdict {
+    /// The list is empty: no restriction from this source.
+    NotRestricted,
+    /// The plain account name (no origin restriction) is listed, so the
+    /// account may connect from any origin.
+    Allowed,
+    /// The account is not listed at all.
+    Excluded,
+    /// Only `account@origin` (or a wildcard origin) entries match the name.
+    /// adarga cannot validate the operator's origin, so such an entry alone
+    /// may lock the operator out; it is never accepted on name match alone.
+    OriginUnverifiable(Vec<String>),
+}
+
+fn evaluate_allow_users(patterns: &[String], account: &str) -> AllowUsersVerdict {
+    if patterns.is_empty() {
+        return AllowUsersVerdict::NotRestricted;
+    }
+    let mut origin_restricted = Vec::new();
+    for pattern in patterns {
+        if pattern == account {
+            return AllowUsersVerdict::Allowed;
+        }
+        if let Some((name, _origin)) = pattern.split_once('@') {
+            if name == account || name == "*" || name == "?" {
+                origin_restricted.push(pattern.clone());
+            }
+        }
+    }
+    if !origin_restricted.is_empty() {
+        return AllowUsersVerdict::OriginUnverifiable(origin_restricted);
+    }
+    AllowUsersVerdict::Excluded
 }
 
 /// Check every locally verifiable requirement for `account` to keep SSH
@@ -491,12 +544,17 @@ pub fn check_local_requirements(
             ));
         }
         if let Some(effective) = &effective {
-            paths = authorized_keys_paths(effective, account, &home);
-            if !account_has_public_key(system, &paths) {
-                failures.push(format!(
-                    "account `{account}` has no usable public key in {}; reuse an existing key or install a public key for that account first",
-                    paths.join(", ")
-                ));
+            match authorized_keys_paths(effective, account, &home) {
+                Ok(found_paths) => {
+                    paths = found_paths;
+                    if !account_has_public_key(system, &paths) {
+                        failures.push(format!(
+                            "account `{account}` has no usable public key in {}; enroll a public key for that account first (ssh-copy-id from the client or the console commands printed by the interactive flow)",
+                            paths.join(", ")
+                        ));
+                    }
+                }
+                Err(error) => failures.push(error),
             }
         }
     } else {
@@ -514,17 +572,27 @@ pub fn check_local_requirements(
             ),
         }
         let param_allow_users = allow_users_param(params);
-        if !param_allow_users.is_empty() && !account_allowed(&param_allow_users, account) {
-            failures.push(format!(
+        match evaluate_allow_users(&param_allow_users, account) {
+            AllowUsersVerdict::NotRestricted | AllowUsersVerdict::Allowed => {}
+            AllowUsersVerdict::Excluded => failures.push(format!(
                 "account `{account}` is not in ssh.allow_users ({}): the rendered drop-in would exclude it",
                 param_allow_users.join(" ")
-            ));
+            )),
+            AllowUsersVerdict::OriginUnverifiable(entries) => failures.push(format!(
+                "ssh.allow_users restricts `{account}` to an origin adarga cannot verify ({}): list the plain account name `{account}` or confirm access from that origin yourself",
+                entries.join(" ")
+            )),
         }
-        if !effective.allow_users.is_empty() && !account_allowed(&effective.allow_users, account) {
-            failures.push(format!(
+        match evaluate_allow_users(&effective.allow_users, account) {
+            AllowUsersVerdict::NotRestricted | AllowUsersVerdict::Allowed => {}
+            AllowUsersVerdict::Excluded => failures.push(format!(
                 "the effective OpenSSH AllowUsers ({}) does not allow account `{account}`",
                 effective.allow_users.join(" ")
-            ));
+            )),
+            AllowUsersVerdict::OriginUnverifiable(entries) => failures.push(format!(
+                "the effective OpenSSH AllowUsers restricts `{account}` to an origin adarga cannot verify ({}): widen it to the plain account name `{account}` or confirm access from that origin yourself",
+                entries.join(" ")
+            )),
         }
     }
 
@@ -580,80 +648,21 @@ pub fn enforce(
     check_local_requirements(system, params, Some(account))
 }
 
-/// Install one public key for the selected account only.
-///
-/// Creates the key directory (0700) and appends the public key to the
-/// effective `authorized_keys` file inside the account home (0600, owned by
-/// the account), deduplicating identical keys. Root's files are never
-/// touched, and paths outside the account home are refused (fail-closed).
-pub fn install_public_key(
-    system: &dyn System,
-    account: &str,
-    public_key: &str,
-) -> Result<String, String> {
-    let key = validate_public_key_line(public_key)?;
-    let account = account.trim();
-    if !valid_account_name(account) {
-        return Err(format!("`{account}` is not a valid account name"));
-    }
-    if account == "root" {
-        return Err(
-            "refusing to install a key for `root`: choose a non-root account with sudo".to_string(),
-        );
-    }
-    let entry = passwd_entry(system, account)
-        .ok_or_else(|| format!("account `{account}` does not exist on this host"))?;
-    if entry.uid == 0 || entry.name == "root" {
-        return Err(
-            "refusing to install a key for a uid 0 account: choose a non-root account with sudo"
-                .to_string(),
-        );
-    }
-    let groups = all_groups(system);
-    if !has_sudo(system, &entry, &groups) {
-        return Err(format!(
-            "refusing to install a key for `{account}`: the account has no sudo rights"
-        ));
-    }
-    let effective = effective_sshd(system)?;
-    let home = normalize_path(&entry.home);
-    let paths = authorized_keys_paths(&effective, account, &home);
-    let home_prefix = format!("{home}/");
-    let Some(path) = paths.iter().find(|p| p.starts_with(&home_prefix)) else {
-        return Err(format!(
-            "the effective AuthorizedKeysFile for `{account}` ({}) is outside the account home ({home}); install the public key manually and re-run",
-            paths.join(", ")
-        ));
-    };
-    let existing = system.read_file(path).unwrap_or_default();
-    if existing.lines().any(|line| line.trim() == key) {
-        return Ok(format!("public key already present in {path}"));
-    }
-    let parent = path
-        .rsplit_once('/')
-        .map(|(dir, _)| dir.to_string())
-        .unwrap_or_else(|| home.clone());
-    system
-        .create_dir_all(&parent)
-        .map_err(|e| format!("creating {parent}: {e}"))?;
-    system
-        .set_dir_mode(&parent, 0o700)
-        .map_err(|e| format!("setting mode 0700 on {parent}: {e}"))?;
-    let mut content = existing;
-    if !content.is_empty() && !content.ends_with('\n') {
-        content.push('\n');
-    }
-    content.push_str(&key);
-    content.push('\n');
-    let group = groups
-        .iter()
-        .find(|g| g.gid == entry.gid)
-        .map(|g| g.name.clone())
-        .unwrap_or_else(|| account.to_string());
-    system
-        .write_file_meta(path, &content, Some(0o600), Some((account, &group)))
-        .map_err(|e| format!("writing {path}: {e}"))?;
-    Ok(format!("installed public key in {path}"))
+/// How the operator enrolls a public key for the selected account without
+/// adarga writing into the account's home: from the client with
+/// `ssh-copy-id` while SSH access still exists, or from the provider console
+/// running the explicit commands as the account itself. adarga never installs
+/// keys as root and never changes permissions on account-controlled paths.
+pub fn enrollment_guidance(account: &str, server: &str) -> Vec<String> {
+    vec![
+        format!(
+            "From the client, while you still have SSH access (password or root session):\n  {}\n  ssh-copy-id -i ~/.ssh/id_ed25519_adarga.pub {account}@{server}",
+            client_key_commands(account, server)[0]
+        ),
+        format!(
+            "Or from the provider console, as the account itself (this creates ~/.ssh owned by {account}; never copy a private key to the server):\n  sudo -iu {account}\n  install -d -m 700 ~/.ssh\n  cat >> ~/.ssh/authorized_keys   # paste the public key line (ssh-ed25519 AAAA...), then Ctrl-D\n  chmod 600 ~/.ssh/authorized_keys"
+        ),
+    ]
 }
 
 /// Client-side commands that create a dedicated Ed25519 key and print its
@@ -687,8 +696,7 @@ fn server_name(system: &dyn System) -> String {
 
 enum KeyChoice {
     KeepExisting,
-    Install,
-    GenerateOnClient,
+    GuideEnrollment,
     Skip,
     Cancel,
 }
@@ -709,11 +717,12 @@ fn offer_skip_or_cancel(
 }
 
 /// Guided pre-flight for interactive `apply`: choose a non-root account
-/// with sudo, reuse an existing public key or install/create one for that
-/// account only, then require the operator to run and confirm a new
-/// key-only SSH login plus sudo from another terminal. Local requirements
-/// are checked before asking for confirmation; when the key is not ready
-/// the operator can skip the rule or cancel the run.
+/// with sudo, reuse an existing public key or get guidance to enroll one
+/// (`ssh-copy-id` from the client or console commands run as the account),
+/// then require the operator to run and confirm a new key-only SSH login
+/// plus sudo from another terminal. Local requirements are checked before
+/// asking for confirmation; when the key is not ready the operator can skip
+/// the rule or cancel the run.
 pub fn run_interactive_flow(
     system: &dyn System,
     params: &toml::Table,
@@ -759,12 +768,17 @@ pub fn run_interactive_flow(
             }
         };
         let home = normalize_path(&entry.home);
-        let paths = authorized_keys_paths(&effective, &account, &home);
+        let paths = match authorized_keys_paths(&effective, &account, &home) {
+            Ok(paths) => paths,
+            Err(error) => {
+                return offer_skip_or_cancel(
+                    prompter,
+                    &format!("{error}. ssh.hardening cannot verify key access for {account}."),
+                );
+            }
+        };
         let has_key = account_has_public_key(system, &paths);
-        let primary_path = paths
-            .first()
-            .cloned()
-            .unwrap_or_else(|| format!("{home}/{DEFAULT_AUTHORIZED_KEYS_FILE}"));
+        let primary_path = paths.first().cloned().unwrap_or_default();
 
         let mut options: Vec<String> = Vec::new();
         let mut choices: Vec<KeyChoice> = Vec::new();
@@ -772,13 +786,10 @@ pub fn run_interactive_flow(
             options.push(format!("Reuse the existing public key in {primary_path}"));
             choices.push(KeyChoice::KeepExisting);
         }
-        options.push(
-            "Install a public key for this account (paste an existing or newly generated public key)"
-                .to_string(),
-        );
-        choices.push(KeyChoice::Install);
-        options.push("Generate a new Ed25519 key on the client (show commands first)".to_string());
-        choices.push(KeyChoice::GenerateOnClient);
+        options.push(format!(
+            "Show how to enroll a public key for {account} (ssh-copy-id from the client or console commands as {account})"
+        ));
+        choices.push(KeyChoice::GuideEnrollment);
         options.push("Skip ssh.hardening for now and apply the remaining rules".to_string());
         choices.push(KeyChoice::Skip);
         options.push("Cancel the run without applying anything".to_string());
@@ -800,7 +811,8 @@ pub fn run_interactive_flow(
             KeyChoice::KeepExisting => {
                 if !has_key {
                     prompter.show(&format!(
-                        "No usable public key was found in {primary_path}; install one for {account}."
+                        "No usable public key was found in {}; enroll one for {account} first.",
+                        paths.join(", ")
                     ));
                     continue;
                 }
@@ -808,31 +820,20 @@ pub fn run_interactive_flow(
                     "Reusing the existing public key in {primary_path}."
                 ));
             }
-            KeyChoice::Install | KeyChoice::GenerateOnClient => {
-                if matches!(choice, KeyChoice::GenerateOnClient) {
-                    let commands = client_key_commands(&account, &server);
-                    prompter.show(&format!(
-                        "On the client machine (never copy the private key to the server):\n  {}\n  {}",
-                        commands[0], commands[1]
-                    ));
-                }
-                let Some(pasted) = prompter.input(
-                    "Paste the OpenSSH public key line (`ssh-ed25519 AAAA... comment`), or leave it empty to go back",
-                )?
+            KeyChoice::GuideEnrollment => {
+                let guidance = enrollment_guidance(&account, &server);
+                prompter.show(&format!(
+                    "adarga does not write key files for {account}. Enroll the public key yourself:\n{}\n{}",
+                    guidance[0], guidance[1]
+                ));
+                let Some(enrolled) = prompter.confirm(&format!(
+                    "Is a usable public key now enrolled for {account}?"
+                ))?
                 else {
                     return Ok(PreflightOutcome::Cancelled);
                 };
-                if pasted.trim().is_empty() {
+                if !enrolled {
                     continue;
-                }
-                match install_public_key(system, &account, &pasted) {
-                    Ok(message) => prompter.show(&message),
-                    Err(error) => {
-                        prompter.show(&format!(
-                            "Could not install the public key for {account}: {error}"
-                        ));
-                        continue;
-                    }
                 }
             }
         }

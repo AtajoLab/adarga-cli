@@ -187,28 +187,41 @@ Interactive `apply` guides the flow:
 1. **Choose the account.** Only non-root accounts with sudo and a login shell
    are offered; `root` is never offered.
 2. **Have a public key for that account.** You can reuse an existing key from
-   that account's `authorized_keys`, paste an existing public key, or generate
-   a dedicated Ed25519 key on the **client** machine (the private key never
-   moves to the server). Adarga shows the client commands:
+   that account's `authorized_keys`, or let adarga show you how to enroll one.
+   **adarga never writes key files as root and never changes permissions on
+   account-controlled paths.** Enrollment is done by you, either from the
+   client while SSH access still exists, or from the provider console running
+   the commands as the account itself:
 
    ```sh
+   # From the client (still has SSH access via password or root):
    ssh-keygen -t ed25519 -a 64 -C "adarga ssh <account>@<server>" -f ~/.ssh/id_ed25519_adarga
-   cat ~/.ssh/id_ed25519_adarga.pub
+   ssh-copy-id -i ~/.ssh/id_ed25519_adarga.pub <account>@<server>
+
+   # Or from the provider console, as the account itself:
+   sudo -iu <account>
+   install -d -m 700 ~/.ssh
+   cat >> ~/.ssh/authorized_keys   # paste the public key line, then Ctrl-D
+   chmod 600 ~/.ssh/authorized_keys
    ```
 
-   Only the public key is installed, and only for the selected account, at
-   the effective `AuthorizedKeysFile` inside that account's home (directory
-   `0700`, file `0600`, owned by the account, identical keys deduplicated).
-   Private keys, multi-line input, option prefixes and paths outside the
-   account home are rejected.
+   The private key never leaves the client. adarga only reads the effective
+   `AuthorizedKeysFile` to check that a usable public key is present; it never
+   creates `~/.ssh`, rewrites `authorized_keys` or chmods account directories.
 3. **If the key is not ready**, you can skip `ssh.hardening` (the remaining
    rules still apply) or cancel the whole run. Nothing has been written yet.
 4. **Local requirements are checked**: account exists, non-root, login shell,
-   sudo (`sudo`/`wheel`/`admin` group, sudoers rule or
-   `/etc/sudoers.d/<account>`), a usable public key, effective OpenSSH
-   (`sshd -T`) reporting `PubkeyAuthentication yes`, and `AllowUsers` — both
-   the rule parameter `[ssh] allow_users` and the effective `sshd -T` value —
-   not excluding the account. Missing requirements fail closed.
+   sudo (`sudo`/`wheel`/`admin` group, sudoers rule, `/etc/sudoers.d/<account>`
+   or `sudo -l -U <account>`), a usable public key, effective OpenSSH
+   (`sshd -T`) reporting `PubkeyAuthentication yes`, an effective
+   `AuthorizedKeysFile` that can be resolved (`none` or unsupported
+   expansions such as `%U` fail closed instead of guessing a default), and
+   `AllowUsers` — both the rule parameter `[ssh] allow_users` and the
+   effective `sshd -T` value — not excluding the account. An entry such as
+   `account@origin` is **not** accepted by name match alone: adarga cannot
+   validate your origin, so it fails closed unless the plain account name is
+   listed or you confirm access from that origin yourself. Missing
+   requirements fail closed.
 5. **Verify from another terminal.** Adarga prints a command that forces a
    NEW, key-only, non-multiplexed SSH session and checks sudo, and asks you to
    confirm it:
@@ -250,10 +263,11 @@ previous drop-in, or removes it, and reloads sshd), or manually delete
 `/etc/ssh/sshd_config.d/00-hardening.conf` and run `systemctl reload ssh`.
 
 Limitations: the remote login test is a human confirmation, not a
-verification performed by adarga; automatic key import requires the
-effective `AuthorizedKeysFile` to resolve inside the account home; and
-`ssh.hardening` remains skipped inside containers (`safe_in_container =
-false`).
+verification performed by adarga; adarga does not enroll keys (use
+`ssh-copy-id` from the client or the console commands as the account); an
+`AllowUsers` entry restricted to `account@origin` cannot be validated and
+fails closed; and `ssh.hardening` remains skipped inside containers
+(`safe_in_container = false`).
 
 ## Terminal experience
 

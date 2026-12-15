@@ -124,7 +124,6 @@ fn reload_ran(system: &MockSystem) -> bool {
 #[derive(Debug)]
 enum ScriptStep {
     Choose(Option<usize>),
-    Input(Option<String>),
     Confirm(Option<bool>),
 }
 
@@ -158,14 +157,6 @@ impl SshAccessPrompter for ScriptedPrompter {
         match self.steps.pop_front() {
             Some(ScriptStep::Choose(value)) => Ok(value),
             Some(other) => Err(format!("expected a choose step, got {other:?}")),
-            None => Err("scripted prompter ran out of steps".to_string()),
-        }
-    }
-
-    fn input(&mut self, _prompt: &str) -> Result<Option<String>, String> {
-        match self.steps.pop_front() {
-            Some(ScriptStep::Input(value)) => Ok(value),
-            Some(other) => Err(format!("expected an input step, got {other:?}")),
             None => Err("scripted prompter ran out of steps".to_string()),
         }
     }
@@ -210,10 +201,11 @@ fn missing_key_fails_closed_without_writing_drop_in_or_reloading() {
 fn interactive_flow_without_key_lets_the_operator_skip_the_rule() {
     let system = base_system_without_key();
     let params = toml::Table::new();
-    // Account choice first, then the key menu: [Install, Generate, Skip, Cancel].
+    // Account choice first, then the key menu without a key:
+    // [Enroll guidance, Skip, Cancel].
     let mut prompter = ScriptedPrompter::new(vec![
         ScriptStep::Choose(Some(0)),
-        ScriptStep::Choose(Some(2)),
+        ScriptStep::Choose(Some(1)),
     ]);
 
     let outcome = run_interactive_flow(&system, &params, &mut prompter).unwrap();
@@ -248,10 +240,6 @@ fn root_is_excluded_from_selection_and_enforcement() {
     let error = enforce(&system, &params, confirmed("root").as_ref()).unwrap_err();
     assert!(error.contains("excluded"), "{error}");
 
-    let error = install_public_key(&system, "root", PUBLIC_KEY).unwrap_err();
-    assert!(error.contains("refusing"), "{error}");
-    assert!(!system.file_exists("/root/.ssh/authorized_keys"));
-
     let outcome = apply(
         &system,
         &[ssh_rule()],
@@ -267,8 +255,8 @@ fn root_is_excluded_from_selection_and_enforcement() {
     // The interactive selection menu never contains root.
     let mut prompter = ScriptedPrompter::new(vec![
         ScriptStep::Choose(Some(0)),
-        // Existing key: Keep, Install, Generate, Skip, Cancel -> index 3.
-        ScriptStep::Choose(Some(3)),
+        // Existing key: Reuse, Enroll guidance, Skip, Cancel -> index 2.
+        ScriptStep::Choose(Some(2)),
     ]);
     let outcome = run_interactive_flow(&system, &params, &mut prompter).unwrap();
     assert_eq!(outcome, PreflightOutcome::SkipRule);
@@ -293,11 +281,11 @@ fn cancellation_applies_nothing_and_touches_nothing() {
         PreflightOutcome::Cancelled
     );
 
-    // Cancelling from the key menu (with existing key: Keep, Install,
-    // Generate, Skip, Cancel -> index 4).
+    // Cancelling from the key menu (with existing key: Reuse, Enroll
+    // guidance, Skip, Cancel -> index 3).
     let mut prompter = ScriptedPrompter::new(vec![
         ScriptStep::Choose(Some(0)),
-        ScriptStep::Choose(Some(4)),
+        ScriptStep::Choose(Some(3)),
     ]);
     assert_eq!(
         run_interactive_flow(&system, &params, &mut prompter).unwrap(),
@@ -438,15 +426,14 @@ fn confirmed_account_with_key_passes_and_applies() {
 }
 
 #[test]
-fn interactive_valid_case_shows_client_and_verification_commands_and_installs_key() {
-    let system = base_system_without_key();
+fn interactive_valid_case_reuses_existing_key_without_writing_anything() {
+    let system = base_system_with_key();
     let params = toml::Table::new();
-    // Account, then "Generate a new Ed25519 key on the client" (index 1 when
-    // no key exists), paste the public key, confirm the verification test.
+    let files_before = system.files.borrow().len();
+    // Account, reuse the existing key (index 0), confirm the verification.
     let mut prompter = ScriptedPrompter::new(vec![
         ScriptStep::Choose(Some(0)),
-        ScriptStep::Choose(Some(1)),
-        ScriptStep::Input(Some(PUBLIC_KEY.to_string())),
+        ScriptStep::Choose(Some(0)),
         ScriptStep::Confirm(Some(true)),
     ]);
 
@@ -459,9 +446,6 @@ fn interactive_valid_case_shows_client_and_verification_commands_and_installs_ke
     assert!(approved.verified);
 
     let shown = prompter.shown_text();
-    // Client-side Ed25519 generation commands are displayed.
-    assert!(shown.contains("ssh-keygen -t ed25519"), "{shown}");
-    assert!(shown.contains("~/.ssh/id_ed25519_adarga.pub"), "{shown}");
     // Verification command forces public key auth, disables multiplexing
     // and checks sudo.
     assert!(shown.contains("PubkeyAuthentication=yes"), "{shown}");
@@ -477,20 +461,8 @@ fn interactive_valid_case_shows_client_and_verification_commands_and_installs_ke
     assert!(shown.contains("sudo id -u"), "{shown}");
     // Human confirmation is distinguished from real verification.
     assert!(shown.contains("human confirmation"), "{shown}");
-
-    // Only the selected account gets the key, with safe ownership/mode.
-    let installed = system.read_file(OPERATOR_KEYS).unwrap();
-    assert_eq!(installed, format!("{PUBLIC_KEY}\n"));
-    assert_eq!(system.file_mode(OPERATOR_KEYS).unwrap(), 0o600);
-    assert_eq!(
-        system
-            .file_owner(OPERATOR_KEYS)
-            .unwrap()
-            .user_name
-            .as_deref(),
-        Some("operator")
-    );
-    assert!(!system.file_exists("/root/.ssh/authorized_keys"));
+    // The flow never writes files or touches the account's key material.
+    assert_eq!(system.files.borrow().len(), files_before);
     assert!(!system.file_exists(DROP_IN));
 
     // The approved confirmation lets the engine apply the rule.
@@ -585,41 +557,129 @@ fn sudo_detection_falls_back_to_sudo_query_for_cloud_init_style_drop_ins() {
 }
 
 #[test]
-fn install_public_key_is_scoped_validated_and_idempotent() {
+fn enrollment_guidance_covers_account_without_ssh_dir_and_writes_nothing() {
     let system = base_system_without_key();
-
-    // Private keys, multi-line input and garbage are rejected.
-    assert!(
-        install_public_key(&system, "operator", "-----BEGIN OPENSSH PRIVATE KEY-----").is_err()
-    );
-    assert!(
-        install_public_key(&system, "operator", &format!("{PUBLIC_KEY}\n{PUBLIC_KEY}")).is_err()
-    );
-    assert!(install_public_key(&system, "operator", "not-a-key AAA").is_err());
+    let params = toml::Table::new();
+    // There is no ~/.ssh directory and no authorized_keys for the account.
     assert!(!system.file_exists(OPERATOR_KEYS));
+    let files_before = system.files.borrow().len();
 
-    // A valid key is installed once and deduplicated on repeat.
-    let first = install_public_key(&system, "operator", PUBLIC_KEY).unwrap();
-    assert!(first.contains("installed public key"), "{first}");
-    let second = install_public_key(&system, "operator", PUBLIC_KEY).unwrap();
-    assert!(second.contains("already present"), "{second}");
-    assert_eq!(
-        system.read_file(OPERATOR_KEYS).unwrap(),
-        format!("{PUBLIC_KEY}\n")
+    // The missing key fails closed with guidance to enroll one.
+    let error = check_local_requirements(&system, &params, Some("operator")).unwrap_err();
+    assert!(error.contains("no usable public key"), "{error}");
+
+    // Account, enroll guidance, decline (nothing enrolled), then skip.
+    // Menu without key: [Enroll guidance, Skip, Cancel].
+    let mut prompter = ScriptedPrompter::new(vec![
+        ScriptStep::Choose(Some(0)),
+        ScriptStep::Choose(Some(0)),
+        ScriptStep::Confirm(Some(false)),
+        ScriptStep::Choose(Some(1)),
+    ]);
+    let outcome = run_interactive_flow(&system, &params, &mut prompter).unwrap();
+    assert_eq!(outcome, PreflightOutcome::SkipRule);
+
+    let shown = prompter.shown_text();
+    // Client-side enrollment with ssh-copy-id while access still exists.
+    assert!(shown.contains("ssh-copy-id -i"), "{shown}");
+    assert!(shown.contains("ssh-keygen -t ed25519"), "{shown}");
+    // Console enrollment run as the account itself, never as root writes.
+    assert!(shown.contains("sudo -iu operator"), "{shown}");
+    assert!(shown.contains("install -d -m 700 ~/.ssh"), "{shown}");
+    assert!(shown.contains("authorized_keys"), "{shown}");
+    assert!(shown.contains("does not write key files"), "{shown}");
+    // Absence of ~/.ssh is handled without creating or chmodding anything.
+    assert_eq!(system.files.borrow().len(), files_before);
+    assert!(!system.file_exists(OPERATOR_KEYS));
+    assert!(!system.file_exists("/home/operator/.ssh"));
+}
+
+#[test]
+fn authorized_keys_file_none_or_unsupported_is_not_replaced_by_a_default() {
+    let mut system = base_system_with_key();
+    let params = toml::Table::new();
+
+    // `none`: OpenSSH accepts no authorized keys file; do not invent one.
+    system.add_command(
+        &["sshd", "-T"],
+        CommandOutput::with_stdout(0, "pubkeyauthentication yes\nauthorizedkeysfile none\n"),
     );
+    let error = check_local_requirements(&system, &params, Some("operator")).unwrap_err();
+    assert!(error.contains("AuthorizedKeysFile is `none`"), "{error}");
 
-    // AuthorizedKeysFile outside the account home is refused.
-    let mut outside = base_system_without_key();
-    outside.add_command(
+    // An unsupported expansion (`%U`) is not resolved to a default either.
+    let mut system = base_system_with_key();
+    system.add_command(
         &["sshd", "-T"],
         CommandOutput::with_stdout(
             0,
-            "pubkeyauthentication yes\nauthorizedkeysfile /etc/ssh/authorized_keys\n",
+            "pubkeyauthentication yes\nauthorizedkeysfile %U/.ssh/authorized_keys\n",
         ),
     );
-    let error = install_public_key(&outside, "operator", PUBLIC_KEY).unwrap_err();
-    assert!(error.contains("outside the account home"), "{error}");
-    assert!(!outside.file_exists("/etc/ssh/authorized_keys"));
+    let error = check_local_requirements(&system, &params, Some("operator")).unwrap_err();
+    assert!(error.contains("expansion adarga cannot verify"), "{error}");
+
+    // No directive reported: OpenSSH's real default applies and is checked.
+    let mut system = base_system_with_key();
+    system.add_command(
+        &["sshd", "-T"],
+        CommandOutput::with_stdout(0, "pubkeyauthentication yes\n"),
+    );
+    let access = check_local_requirements(&system, &params, Some("operator")).unwrap();
+    assert_eq!(
+        access.authorized_keys_paths,
+        vec![OPERATOR_KEYS.to_string()]
+    );
+}
+
+#[test]
+fn allow_users_account_at_origin_is_never_accepted_by_name_alone() {
+    let system = base_system_with_key();
+
+    // New rule parameter with user@origin cannot be validated: fail closed.
+    let mut origin_params = toml::Table::new();
+    let mut ssh = toml::Table::new();
+    ssh.insert(
+        "allow_users".to_string(),
+        toml::Value::Array(vec![toml::Value::String("operator@10.0.0.5".to_string())]),
+    );
+    origin_params.insert("ssh".to_string(), toml::Value::Table(ssh));
+    let error = check_local_requirements(&system, &origin_params, Some("operator")).unwrap_err();
+    assert!(error.contains("origin adarga cannot verify"), "{error}");
+    assert!(error.contains("operator@10.0.0.5"), "{error}");
+    let outcome = apply(
+        &system,
+        &[ssh_rule()],
+        &base_profile(),
+        &origin_params,
+        &apply_options(confirmed("operator"), false),
+    )
+    .unwrap();
+    assert_eq!(outcome.records[0].status, RuleStatus::Failed);
+    assert!(!system.file_exists(DROP_IN));
+    assert!(!reload_ran(&system));
+
+    // Effective OpenSSH AllowUsers with user@origin fails closed the same way.
+    let mut effective_origin = base_system_with_key();
+    effective_origin.add_command(
+        &["sshd", "-T"],
+        sshd_effective("allowusers operator@10.0.0.5\n"),
+    );
+    let params = toml::Table::new();
+    let error = check_local_requirements(&effective_origin, &params, Some("operator")).unwrap_err();
+    assert!(error.contains("origin adarga cannot verify"), "{error}");
+
+    // The plain account name is accepted from any origin.
+    let mut plain = base_system_with_key();
+    plain.add_command(&["sshd", "-T"], sshd_effective("allowusers operator\n"));
+    let mut plain_params = toml::Table::new();
+    let mut ssh = toml::Table::new();
+    ssh.insert(
+        "allow_users".to_string(),
+        toml::Value::Array(vec![toml::Value::String("operator".to_string())]),
+    );
+    plain_params.insert("ssh".to_string(), toml::Value::Table(ssh));
+    assert!(check_local_requirements(&plain, &plain_params, Some("operator")).is_ok());
 }
 
 #[test]

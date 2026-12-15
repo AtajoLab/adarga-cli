@@ -31,18 +31,6 @@ impl SshAccessPrompter for DialoguerPrompter {
         }
     }
 
-    fn input(&mut self, prompt: &str) -> Result<Option<String>, String> {
-        match dialoguer::Input::<String>::new()
-            .with_prompt(prompt)
-            .allow_empty(true)
-            .interact_text()
-        {
-            Ok(value) => Ok(Some(value)),
-            Err(error) if is_interrupted(&error) => Ok(None),
-            Err(error) => Err(format!("interactive input failed: {error}")),
-        }
-    }
-
     fn confirm(&mut self, prompt: &str) -> Result<Option<bool>, String> {
         match dialoguer::Confirm::new()
             .with_prompt(prompt)

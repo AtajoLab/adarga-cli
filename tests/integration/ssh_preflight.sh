@@ -7,6 +7,9 @@
 #   * non-interactive apply without --ssh-access-confirmed fails safe: exit 1,
 #     no drop-in written, sshd not reloaded, SSH still works;
 #   * an account without a usable public key fails safe the same way;
+#   * an account without ~/.ssh at all fails safe without adarga creating the
+#     directory, then enrolls a key following the offered console flow run as
+#     the account itself and verifies a new key-only SSH session plus sudo;
 #   * root is rejected even with --ssh-access-confirmed;
 #   * with a confirmed non-root sudo account that has a key, apply writes the
 #     drop-in, reloads sshd, and a NEW key-only SSH session plus sudo works
@@ -34,13 +37,16 @@ if [[ "${ADARGA_SSH_PREFLIGHT_INNER:-}" == "1" ]]; then
 
     useradd -m -s /bin/bash -G sudo deploy
     useradd -m -s /bin/bash -G sudo nokey
+    useradd -m -s /bin/bash -G sudo fresh
     printf 'deploy ALL=(ALL) NOPASSWD:ALL\n' > /etc/sudoers.d/90-deploy-test
-    chmod 0440 /etc/sudoers.d/90-deploy-test
+    printf 'fresh ALL=(ALL) NOPASSWD:ALL\n' > /etc/sudoers.d/90-fresh-test
+    chmod 0440 /etc/sudoers.d/90-deploy-test /etc/sudoers.d/90-fresh-test
 
     ssh-keygen -t ed25519 -N '' -C "adarga isolated test" -f /root/client_key >/dev/null
     install -d -m 0700 -o deploy -g deploy /home/deploy/.ssh
     install -m 0600 -o deploy -g deploy /root/client_key.pub /home/deploy/.ssh/authorized_keys
     # nokey intentionally has no authorized_keys.
+    # fresh intentionally has no ~/.ssh directory at all.
 
     # systemctl shim: there is no systemd inside the container; `reload ssh`
     # sends SIGHUP to the real sshd and `is-active ssh` reports real state.
@@ -76,12 +82,13 @@ SH
     # -n keeps ssh from reading this script's stdin.
     ssh_verify() {
         local account="$1"
+        local key="${2:-/root/client_key}"
         ssh -n -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
             -o LogLevel=ERROR \
             -o PubkeyAuthentication=yes -o PreferredAuthentications=publickey \
             -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no \
             -o IdentitiesOnly=yes -o ControlMaster=no -o ControlPath=none \
-            -o ControlPersist=no -i /root/client_key \
+            -o ControlPersist=no -i "$key" \
             "$account@127.0.0.1" 'sudo id -u'
     }
 
@@ -138,17 +145,45 @@ SH
     [[ ! -e "$DROP_IN" ]] || fail "drop-in was written for root"
     [[ ! -e /tmp/reload.log ]] || fail "sshd was reloaded for root"
 
+    echo "--- account without ~/.ssh fails safe and the drop-in is not touched"
+    [[ ! -e /home/fresh/.ssh ]] || fail "fresh must start without ~/.ssh"
+    set +e
+    run_apply --ssh-access-user fresh --ssh-access-confirmed > /tmp/no-ssh-dir.txt 2>&1
+    code=$?
+    set -e
+    [[ "$code" == "1" ]] || { cat /tmp/no-ssh-dir.txt; fail "expected exit 1 for an account without ~/.ssh, got $code"; }
+    grep -q 'no usable public key' /tmp/no-ssh-dir.txt || { cat /tmp/no-ssh-dir.txt; fail "missing missing-key message for the account without ~/.ssh"; }
+    [[ ! -e "$DROP_IN" ]] || fail "drop-in was written for an account without ~/.ssh"
+    [[ ! -e /tmp/reload.log ]] || fail "sshd was reloaded for an account without ~/.ssh"
+    [[ ! -e /home/fresh/.ssh ]] || fail "adarga must not create ~/.ssh as root"
+    out="$(ssh_verify deploy)"
+    [[ "$out" == "0" ]] || fail "SSH broke after failed account-without-.ssh apply"
+
+    echo "--- enroll fresh following the offered console flow, run as the account itself"
+    ssh-keygen -t ed25519 -N '' -C "adarga isolated fresh" -f /root/fresh_key >/dev/null
+    # The interactive flow prints exactly these lines under `sudo -iu <account>`;
+    # here they are executed as fresh, never by adarga as root.
+    sudo -iu fresh bash -lc 'install -d -m 700 ~/.ssh'
+    cat /root/fresh_key.pub | sudo -iu fresh bash -lc 'cat >> ~/.ssh/authorized_keys'
+    sudo -iu fresh bash -lc 'chmod 600 ~/.ssh/authorized_keys'
+    [[ "$(stat -c '%U %a' /home/fresh/.ssh)" == "fresh 700" ]] || fail "~/.ssh is not owned by fresh with mode 700"
+    [[ "$(stat -c '%U %a' /home/fresh/.ssh/authorized_keys)" == "fresh 600" ]] || fail "authorized_keys is not owned by fresh with mode 600"
+    out="$(ssh_verify fresh /root/fresh_key)"
+    [[ "$out" == "0" ]] || fail "pre-hardening fresh SSH verification returned '$out'"
+
     echo "--- confirmed non-root sudo account with a key applies, reloads and SSH still works"
     set +e
-    run_apply --ssh-access-user deploy --ssh-access-confirmed > /tmp/applied.txt 2>&1
+    run_apply --ssh-access-user fresh --ssh-access-confirmed > /tmp/applied.txt 2>&1
     code=$?
     set -e
     [[ "$code" == "0" ]] || { cat /tmp/applied.txt; fail "expected exit 0 for the valid case, got $code"; }
     [[ -e "$DROP_IN" ]] || fail "drop-in was not written"
     grep -q '^PermitRootLogin no$' "$DROP_IN" || fail "drop-in missing PermitRootLogin no"
     grep -q '^reload$' /tmp/reload.log || fail "sshd was not reloaded"
+    out="$(ssh_verify fresh /root/fresh_key)"
+    [[ "$out" == "0" ]] || fail "post-hardening fresh SSH verification returned '$out'"
     out="$(ssh_verify deploy)"
-    [[ "$out" == "0" ]] || fail "post-hardening SSH verification returned '$out'"
+    [[ "$out" == "0" ]] || fail "post-hardening deploy SSH verification returned '$out'"
 
     echo "--- after hardening: effective OpenSSH state, password and root login are refused"
     sshd -T > /tmp/effective-sshd.txt

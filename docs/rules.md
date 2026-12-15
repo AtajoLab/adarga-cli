@@ -155,14 +155,20 @@ rule against locking the operator out of the host:
   — no drop-in written, no sshd reload — unless the operator selected a
   non-root account with sudo, that account has a usable public key, the
   effective OpenSSH configuration (`sshd -T`) allows public key
-  authentication and does not exclude the account via `AllowUsers` (also
-  checked against `[ssh] allow_users`), and the operator explicitly
-  confirmed a new key-only, non-multiplexed SSH session plus sudo from
-  another terminal.
-- Interactive `apply` guides the flow (account selection, reusing/importing
-  or generating an Ed25519 key on the client, installing the public key only
-  for the selected account, printing the verification command) and lets the
-  operator skip the rule or cancel the run when the key is not ready.
+  authentication, the effective `AuthorizedKeysFile` can be resolved (`none`
+  or unsupported expansions fail closed instead of guessing a default), and
+  `AllowUsers` does not exclude the account (also checked against
+  `[ssh] allow_users`; an `account@origin` entry is not accepted by name
+  alone because adarga cannot validate the origin). The operator must also
+  explicitly confirm a new key-only, non-multiplexed SSH session plus sudo
+  from another terminal.
+- Interactive `apply` guides the flow: account selection, reusing an existing
+  public key, or showing how to enroll one (`ssh-copy-id` from the client or
+  explicit console commands run as the account itself). adarga never installs
+  keys as root and never chmods account-controlled directories; it only reads
+  the effective authorized keys file to check for a usable public key. When
+  the key is not ready the operator can skip the rule or cancel the run; the
+  verification command is printed before the confirmation question.
 - Non-interactive runs pass `--ssh-access-user <account>` and
   `--ssh-access-confirmed`; the confirmation is a human statement, because
   adarga cannot verify a remote login itself.

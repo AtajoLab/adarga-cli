@@ -34,7 +34,7 @@ pub use rule::{
     RuleError, RuleGuard, Severity, Validate, ValidateMode, RULE_SCHEMA_VERSION,
 };
 pub use ssh_access::{
-    check_local_requirements, client_key_commands, enforce, install_public_key, sudo_accounts,
+    check_local_requirements, client_key_commands, enforce, enrollment_guidance, sudo_accounts,
     validate_public_key_line, verification_commands, LocalAccess, PreflightOutcome,
     SshAccessConfirmation, SshAccessPrompter,
 };
