@@ -13,13 +13,18 @@ use crate::journal::{
     self, CheckEvidence, CommandEvidence, FileBackup, RuleRecord, RuleStatus, RunRecord, ServiceOp,
 };
 use crate::render::{render, render_when};
-use crate::rule::{Action, Check, CommandExpect, FailurePolicy, Preflight, Rule, ValidateMode};
+use crate::rule::{
+    Action, Check, CommandExpect, FailurePolicy, Preflight, Rule, RuleGuard, ValidateMode,
+};
 use crate::ssh_access;
 use crate::system::{CommandOutput, System, SystemError};
 use serde::Serialize;
 
 /// Maximum characters of stdout/stderr kept as evidence per command.
 const EXCERPT_LIMIT: usize = 2000;
+
+/// Maximum characters of host output quoted inside a message or warning.
+const MESSAGE_EXCERPT_LIMIT: usize = 300;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -39,6 +44,35 @@ pub enum EngineError {
     NotRoot,
     #[error("selection index {0} is out of range")]
     InvalidSelection(usize),
+}
+
+/// Phase of rule processing, reported through [ProgressEvent]s so UIs
+/// can show live progress while the engine runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    /// Read-only compliance checks (the `plan` part of apply).
+    Audit,
+    /// Remediation actions (or plan rendering in a dry run).
+    Act,
+    /// Post-apply verification checks.
+    Verify,
+}
+
+/// Progress event emitted while `audit`/`apply` process rules. `index`
+/// is zero-based over the run's selected rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum ProgressEvent {
+    PhaseStart {
+        rule_id: String,
+        index: usize,
+        total: usize,
+        phase: Phase,
+    },
+    RuleDone {
+        rule_id: String,
+        status: RuleStatus,
+    },
 }
 
 /// Result of an `audit` pass.
@@ -546,7 +580,7 @@ fn eval_check(
                 detail: if output.exit_code == 0 {
                     "active".to_string()
                 } else {
-                    "not active".to_string()
+                    systemctl_state_detail("not active", &output)
                 },
             })
         }
@@ -580,9 +614,69 @@ fn eval_check(
                 detail: if output.exit_code == 0 {
                     "enabled".to_string()
                 } else {
-                    "not enabled".to_string()
+                    systemctl_state_detail("not enabled", &output)
                 },
             })
+        }
+        Check::UfwStatus { incoming, outgoing } => {
+            let summary = format!("ufw policy: active, {incoming} incoming, {outgoing} outgoing");
+            let argv = ["ufw", "status", "verbose"];
+            let output = match system.run_command(&argv) {
+                Ok(output) => output,
+                Err(SystemError::CommandNotFound(program)) => {
+                    return Ok(CheckEvidence {
+                        summary,
+                        passed: false,
+                        detail: format!("`{program}` is not available on this host"),
+                    });
+                }
+                Err(other) => return Err(other.into()),
+            };
+            record_command(
+                evidence,
+                &argv.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                &output,
+            );
+            if output.exit_code != 0 {
+                return Ok(CheckEvidence {
+                    summary,
+                    passed: false,
+                    detail: format!("`ufw status verbose` failed ({})", command_cause(&output)),
+                });
+            }
+            match parse_ufw_status(&output.stdout) {
+                Ok(parsed) => {
+                    let mut problems = Vec::new();
+                    if parsed.incoming != incoming.as_str() {
+                        problems.push(format!(
+                            "expected `{incoming}` (incoming), found `{}` (incoming)",
+                            parsed.incoming
+                        ));
+                    }
+                    if parsed.outgoing != outgoing.as_str() {
+                        problems.push(format!(
+                            "expected `{outgoing}` (outgoing), found `{}` (outgoing)",
+                            parsed.outgoing
+                        ));
+                    }
+                    let passed = problems.is_empty();
+                    let detail = if passed {
+                        format!("Status: active; {}", parsed.defaults_line)
+                    } else {
+                        format!("{} — {}", parsed.defaults_line, problems.join("; "))
+                    };
+                    Ok(CheckEvidence {
+                        summary,
+                        passed,
+                        detail,
+                    })
+                }
+                Err(reason) => Ok(CheckEvidence {
+                    summary,
+                    passed: false,
+                    detail: reason,
+                }),
+            }
         }
         Check::SwapReport {} => {
             let summary = "swap report".to_string();
@@ -640,6 +734,345 @@ fn record_command(evidence: &mut Vec<CommandEvidence>, argv: &[String], output: 
     });
 }
 
+/// Strip ASCII control characters (including ESC and newlines) from
+/// host or validator text before it reaches a message, warning or
+/// report. Whitespace-like controls collapse to a single space so a
+/// multi-line stderr stays readable on one line.
+fn sanitize_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last_space = false;
+    for ch in text.chars() {
+        match ch {
+            '\n' | '\r' | '\t' => {
+                if !last_space {
+                    out.push(' ');
+                    last_space = true;
+                }
+            }
+            c if (c as u32) < 0x20 || c == '\u{7f}' => {}
+            c => {
+                out.push(c);
+                last_space = false;
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Bounded, control-character-free excerpt for messages and warnings.
+fn sanitized_excerpt(text: &str, limit: usize) -> String {
+    let clean = sanitize_text(text);
+    excerpt(&clean, limit).unwrap_or_default()
+}
+
+/// One-line cause built from a command's exit code and its first useful
+/// output stream (stderr preferred, then stdout), bounded and sanitized.
+fn command_cause(output: &CommandOutput) -> String {
+    let stderr = sanitized_excerpt(&output.stderr, MESSAGE_EXCERPT_LIMIT);
+    let stdout = sanitized_excerpt(&output.stdout, MESSAGE_EXCERPT_LIMIT);
+    let extra = if !stderr.is_empty() { stderr } else { stdout };
+    if extra.is_empty() {
+        format!("exit {}", output.exit_code)
+    } else {
+        format!("exit {}: {}", output.exit_code, extra)
+    }
+}
+
+/// Detail for a failed `systemctl is-active` / `is-enabled` probe. Exit
+/// codes are kept distinct (4 = unit not found, 1 = disabled) and any
+/// stderr text is included, bounded and sanitized.
+fn systemctl_state_detail(state: &str, output: &CommandOutput) -> String {
+    if output.exit_code == 4 {
+        return format!("{state}: unit not found (systemctl exit 4)");
+    }
+    if state == "not enabled" && output.exit_code == 1 {
+        return "not enabled: disabled (systemctl exit 1)".to_string();
+    }
+    let stderr = sanitized_excerpt(&output.stderr, MESSAGE_EXCERPT_LIMIT);
+    if stderr.is_empty() {
+        format!("{state} (systemctl exit {})", output.exit_code)
+    } else {
+        format!("{state} (systemctl exit {}: {})", output.exit_code, stderr)
+    }
+}
+
+/// Detail for a failed service action: exit code plus bounded, sanitized
+/// stderr when systemctl produced one.
+fn systemctl_action_failure(output: &CommandOutput) -> String {
+    let stderr = sanitized_excerpt(&output.stderr, MESSAGE_EXCERPT_LIMIT);
+    if stderr.is_empty() {
+        format!("systemctl failed (exit {})", output.exit_code)
+    } else {
+        format!("systemctl failed (exit {}): {}", output.exit_code, stderr)
+    }
+}
+
+/// Parsed default policy from `ufw status verbose`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UfwDefaults {
+    pub incoming: String,
+    pub outgoing: String,
+    pub routed: Option<String>,
+    /// Normalized `Default:` line as reported by ufw.
+    pub defaults_line: String,
+}
+
+/// Parse the `Status:` and `Default:` lines of `ufw status verbose`.
+///
+/// Only lines whose trimmed text starts with `Status:` or `Default:` are
+/// considered, so a matching substring elsewhere in the output can never
+/// satisfy the policy. Each direction is read from the parenthesised
+/// label of its comma-separated entry on the `Default:` line (swapped
+/// directions fail), whitespace is trimmed, and the optional `routed`
+/// entry (including `disabled (routed)`) is accepted.
+pub fn parse_ufw_status(stdout: &str) -> Result<UfwDefaults, String> {
+    let mut status: Option<String> = None;
+    let mut defaults_line: Option<String> = None;
+    for raw in stdout.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("Status:") {
+            if status.is_some() {
+                return Err("multiple `Status:` lines in ufw output".to_string());
+            }
+            status = Some(rest.trim().to_ascii_lowercase());
+        } else if line.starts_with("Default:") {
+            if defaults_line.is_some() {
+                return Err("multiple `Default:` lines in ufw output".to_string());
+            }
+            defaults_line = Some(line.to_string());
+        }
+    }
+    let status = status.ok_or_else(|| "no `Status:` line in ufw output".to_string())?;
+    if status != "active" {
+        return Err(if status == "inactive" {
+            "firewall is inactive (Status: inactive)".to_string()
+        } else {
+            format!("unexpected firewall status `{status}` (expected `active`)")
+        });
+    }
+    let line = defaults_line.ok_or_else(|| "no `Default:` line in ufw output".to_string())?;
+    let rest = line.strip_prefix("Default:").unwrap_or("").trim();
+    let mut incoming: Option<String> = None;
+    let mut outgoing: Option<String> = None;
+    let mut routed: Option<String> = None;
+    for entry in rest.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            return Err(format!("malformed defaults entry in `{line}`"));
+        }
+        let open = entry
+            .rfind('(')
+            .ok_or_else(|| format!("unknown defaults entry `{entry}` in `{line}`"))?;
+        if !entry.ends_with(')') {
+            return Err(format!("unknown defaults entry `{entry}` in `{line}`"));
+        }
+        let direction = entry[open + 1..entry.len() - 1].trim().to_ascii_lowercase();
+        let value = entry[..open].trim().to_ascii_lowercase();
+        if value.is_empty() {
+            return Err(format!("unknown defaults entry `{entry}` in `{line}`"));
+        }
+        match direction.as_str() {
+            "incoming" | "outgoing" => {
+                if !matches!(value.as_str(), "allow" | "deny" | "reject") {
+                    return Err(format!(
+                        "unknown default value `{value}` for `{direction}` in `{line}`"
+                    ));
+                }
+                let slot = if direction == "incoming" {
+                    &mut incoming
+                } else {
+                    &mut outgoing
+                };
+                if slot.replace(value).is_some() {
+                    return Err(format!("duplicate `({direction})` default in `{line}`"));
+                }
+            }
+            "routed" => {
+                if !matches!(value.as_str(), "allow" | "deny" | "reject" | "disabled") {
+                    return Err(format!(
+                        "unknown default value `{value}` for `routed` in `{line}`"
+                    ));
+                }
+                if routed.replace(value).is_some() {
+                    return Err(format!("duplicate `(routed)` default in `{line}`"));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "unknown defaults direction `({other})` in `{line}`"
+                ));
+            }
+        }
+    }
+    let incoming = incoming.ok_or_else(|| format!("missing `(incoming)` default in `{line}`"))?;
+    let outgoing = outgoing.ok_or_else(|| format!("missing `(outgoing)` default in `{line}`"))?;
+    Ok(UfwDefaults {
+        incoming,
+        outgoing,
+        routed,
+        defaults_line: line,
+    })
+}
+
+/// Settings that visudo-rs reports as unknown but are required by the
+/// sudo policy. Used only to produce an actionable diagnosis; the policy
+/// is never weakened and no alternative validator is substituted.
+fn incompatible_validator_settings(stderr: &str) -> Option<String> {
+    let lower = stderr.to_ascii_lowercase();
+    if !lower.contains("unknown setting") {
+        return None;
+    }
+    const SETTINGS: [&str; 7] = [
+        "log_input",
+        "log_output",
+        "iolog_dir",
+        "iolog_file",
+        "timestamp_timeout",
+        "timestamps_timeout",
+        "log_year",
+    ];
+    let mut found: Vec<&str> = SETTINGS
+        .iter()
+        .copied()
+        .filter(|s| lower.contains(s))
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    if found.is_empty() {
+        Some("unsupported sudoers settings".to_string())
+    } else {
+        Some(found.join(", "))
+    }
+}
+
+/// Actionable message when a `before` validator rejects the candidate
+/// because the host implementation is incompatible (visudo-rs rejects
+/// log_input/log_output and friends). Keeps the full policy, names the
+/// rejected settings and states that nothing was installed.
+fn validation_failure_message(validator: &str, output: &CommandOutput) -> String {
+    let stderr = sanitized_excerpt(&output.stderr, MESSAGE_EXCERPT_LIMIT);
+    if let Some(settings) = incompatible_validator_settings(&output.stderr) {
+        let program = validator.split_whitespace().next().unwrap_or(validator);
+        return format!(
+            "validation incompatible (exit {}): the host `{program}` validator (visudo-rs) rejects required settings: {settings}. \
+             The full policy was kept and the file was NOT installed. \
+             Next: reconcile the host `{program}` validator with the required sudoers Defaults, then re-run.\
+             {}",
+            output.exit_code,
+            if stderr.is_empty() {
+                String::new()
+            } else {
+                format!(" Validator output: {stderr}")
+            }
+        );
+    }
+    let detail = if stderr.is_empty() {
+        "(no stderr)".to_string()
+    } else {
+        stderr
+    };
+    format!("validation failed (exit {}): {detail}", output.exit_code)
+}
+
+/// Outcome of the rule-level provider guard.
+enum ProviderGuard {
+    Proceed,
+    Skip(String),
+    Conflict(String),
+}
+
+/// Evaluate a rule's provider guard: probe the alternative services; when
+/// one is active, check synchronisation with the read-only command. A
+/// detected provider alone never counts as verified synchronisation.
+fn evaluate_provider_guard(
+    guard: &RuleGuard,
+    system: &dyn System,
+    record: &mut RuleRecord,
+) -> ProviderGuard {
+    let mut active_provider: Option<String> = None;
+    for service in &guard.provider_services {
+        let argv = ["systemctl", "is-active", "--quiet", service.as_str()];
+        let output = match system.run_command(&argv) {
+            Ok(output) => output,
+            Err(_) => continue,
+        };
+        record_command(
+            &mut record.commands,
+            &argv.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            &output,
+        );
+        if output.exit_code == 0 {
+            active_provider = Some(service.clone());
+            break;
+        }
+    }
+    let Some(provider) = active_provider else {
+        return ProviderGuard::Proceed;
+    };
+    let argv_ref: Vec<&str> = guard.synchronized_argv.iter().map(String::as_str).collect();
+    let sync_command = guard.synchronized_argv.join(" ");
+    match system.run_command(&argv_ref) {
+        Ok(output) => {
+            record_command(&mut record.commands, &guard.synchronized_argv, &output);
+            let reported = sanitize_text(&output.stdout).to_ascii_lowercase();
+            let expected = guard.synchronized_value.trim().to_ascii_lowercase();
+            if output.exit_code == 0 && reported == expected {
+                let message = guard.skip_message.replace("{provider}", &provider);
+                ProviderGuard::Skip(format!(
+                    "{message} (provider detected: `{provider}` active; synchronisation verified by `{sync_command}` = `{}`)",
+                    sanitized_excerpt(&output.stdout, 80)
+                ))
+            } else {
+                let message = guard.conflict_message.replace("{provider}", &provider);
+                ProviderGuard::Conflict(format!(
+                    "{message} (provider detected: `{provider}` active; synchronisation not verified by `{sync_command}`: {})",
+                    command_cause(&output)
+                ))
+            }
+        }
+        Err(SystemError::CommandNotFound(program)) => {
+            let message = guard.conflict_message.replace("{provider}", &provider);
+            ProviderGuard::Conflict(format!(
+                "{message} (provider detected: `{provider}` active; `{program}` is not available, so synchronisation is unverified)"
+            ))
+        }
+        Err(other) => {
+            let message = guard.conflict_message.replace("{provider}", &provider);
+            ProviderGuard::Conflict(format!(
+                "{message} (provider detected: `{provider}` active; synchronisation not verified by `{sync_command}`: {other})"
+            ))
+        }
+    }
+}
+
+/// Run the provider guard and map a decision into record status/message
+/// plus one evidence entry so reports show why the rule did not run.
+fn evaluate_guard_into_record(
+    guard: &RuleGuard,
+    system: &dyn System,
+    record: &mut RuleRecord,
+) -> Option<(RuleStatus, String)> {
+    match evaluate_provider_guard(guard, system, record) {
+        ProviderGuard::Proceed => None,
+        ProviderGuard::Skip(reason) => {
+            record.checks.push(CheckEvidence {
+                summary: "external provider guard".to_string(),
+                passed: true,
+                detail: reason.clone(),
+            });
+            Some((RuleStatus::Skipped, reason))
+        }
+        ProviderGuard::Conflict(cause) => {
+            record.checks.push(CheckEvidence {
+                summary: "external provider guard".to_string(),
+                passed: false,
+                detail: cause.clone(),
+            });
+            Some((RuleStatus::Failed, cause))
+        }
+    }
+}
+
 fn excerpt(text: &str, limit: usize) -> Option<String> {
     if text.len() <= limit {
         return Some(text.to_string());
@@ -666,6 +1099,31 @@ fn run_checks(
 
 /// Run the audit phase for the profile (optionally restricted to `only`
 /// rule ids). Read-only: never mutates the host.
+/// Invoke a progress callback with panic containment: a panic in the UI
+/// layer is logged and swallowed so it can never abort the engine run —
+/// most importantly after actions have executed and before the manifest
+/// is saved. Unwind safety: the event payload is plain owned data
+/// (`String`/`usize`/`RuleStatus`), so `catch_unwind` cannot leave
+/// shared state behind; the callback reference itself is `&dyn Fn`, not
+/// `&mut`.
+fn emit(progress: Option<&dyn Fn(ProgressEvent)>, event: ProgressEvent) {
+    let Some(cb) = progress else {
+        return;
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cb(event)));
+    if let Err(panic) = result {
+        let message = panic
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "non-string panic payload".to_string());
+        tracing::warn!(target: "adarga::engine", "progress callback panicked (event dropped): {message}");
+        // The panic must be visible even without a tracing subscriber:
+        // a dropped progress event means the UI is de-synced from the run.
+        eprintln!("adarga: warning: progress callback panicked; event dropped ({message})");
+    }
+}
+
 pub fn audit(
     system: &dyn System,
     rules: &[Rule],
@@ -673,15 +1131,58 @@ pub fn audit(
     config: &toml::Table,
     only: Option<&[String]>,
 ) -> Result<AuditOutcome, EngineError> {
+    audit_with_progress(system, rules, profile, config, only, None)
+}
+
+/// [audit](fn.audit.html) with a progress callback: one `PhaseStart`
+/// before each rule's checks and one `RuleDone` when its status is known.
+pub fn audit_with_progress(
+    system: &dyn System,
+    rules: &[Rule],
+    profile: &ResolvedProfile,
+    config: &toml::Table,
+    only: Option<&[String]>,
+    progress: Option<&dyn Fn(ProgressEvent)>,
+) -> Result<AuditOutcome, EngineError> {
     let selected = select_rules(rules, profile, only)?;
+    let total = selected.len();
     let mut records = Vec::new();
-    for rule in selected {
+    for (index, rule) in selected.into_iter().enumerate() {
+        emit(progress, {
+            ProgressEvent::PhaseStart {
+                rule_id: rule.id.clone(),
+                index,
+                total,
+                phase: Phase::Audit,
+            }
+        });
         let mut record = RuleRecord::new(rule);
         if let Some(reason) = skip_reason(rule, system, profile) {
             record.status = RuleStatus::Skipped;
             record.message = reason;
+            emit(progress, {
+                ProgressEvent::RuleDone {
+                    rule_id: record.id.clone(),
+                    status: record.status,
+                }
+            });
             records.push(record);
             continue;
+        }
+        if let Some(guard) = &rule.guard {
+            if let Some((status, message)) = evaluate_guard_into_record(guard, system, &mut record)
+            {
+                record.status = status;
+                record.message = message;
+                emit(progress, {
+                    ProgressEvent::RuleDone {
+                        rule_id: record.id.clone(),
+                        status: record.status,
+                    }
+                });
+                records.push(record);
+                continue;
+            }
         }
         let params = resolve_params(&rule.params, profile.rule_params.get(&rule.id), config);
         // Per-rule containment like apply(): a broken rule must not abort
@@ -691,6 +1192,12 @@ pub fn audit(
             Err(e) => {
                 record.status = RuleStatus::Error;
                 record.message = e.to_string();
+                emit(progress, {
+                    ProgressEvent::RuleDone {
+                        rule_id: record.id.clone(),
+                        status: record.status,
+                    }
+                });
                 records.push(record);
                 continue;
             }
@@ -708,6 +1215,12 @@ pub fn audit(
                 .unwrap_or_else(|| "audit failed".to_string());
             record.message = first_fail;
         }
+        emit(progress, {
+            ProgressEvent::RuleDone {
+                rule_id: record.id.clone(),
+                status: record.status,
+            }
+        });
         records.push(record);
     }
     Ok(AuditOutcome {
@@ -1021,14 +1534,11 @@ fn run_action(
                         record_command(&mut record.commands, &argv, &output);
                         let _ = system.remove_file(&temp_path);
                         if output.exit_code != 0 {
+                            let validator = argv.first().cloned().unwrap_or_default();
                             return Ok(ActionResult {
                                 ok: false,
                                 hard: true,
-                                message: format!(
-                                    "validation failed (exit {}): {}",
-                                    output.exit_code,
-                                    excerpt(&output.stderr, 300).unwrap_or_default()
-                                ),
+                                message: validation_failure_message(&validator, &output),
                             });
                         }
                     }
@@ -1064,13 +1574,13 @@ fn run_action(
                         );
                         if output.exit_code != 0 {
                             restore_last_backup(system, record)?;
+                            let validator = validate.command.first().cloned().unwrap_or_default();
                             return Ok(ActionResult {
                                 ok: false,
                                 hard: true,
                                 message: format!(
-                                    "validation failed (exit {}): {} — restored previous file",
-                                    output.exit_code,
-                                    excerpt(&output.stderr, 300).unwrap_or_default()
+                                    "{} — restored previous file",
+                                    validation_failure_message(&validator, &output)
                                 ),
                             });
                         }
@@ -1093,7 +1603,45 @@ fn run_action(
                 message: "file written".to_string(),
             })
         }
-        Action::Command { argv, failure, .. } => {
+        Action::Command {
+            argv,
+            failure,
+            warning,
+            unless_service_active,
+            skipped_warning,
+            ..
+        } => {
+            // Never launch a second instance of an updater that is already
+            // running: probe the guard service read-only and skip the
+            // command when it is active. No service is started or stopped.
+            if let Some(service) = unless_service_active {
+                let probe = ["systemctl", "is-active", "--quiet", service.as_str()];
+                if let Ok(output) = system.run_command(&probe) {
+                    record_command(
+                        &mut record.commands,
+                        &probe.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                        &output,
+                    );
+                    if output.exit_code == 0 {
+                        let message = skipped_warning.clone().unwrap_or_else(|| {
+                            format!(
+                                "skipped `{}`: service `{service}` is already active",
+                                argv.join(" ")
+                            )
+                        });
+                        record.warnings.push(message.clone());
+                        return Ok(ActionResult {
+                            ok: true,
+                            hard: false,
+                            message,
+                        });
+                    }
+                }
+            }
+            let warn_message = |message: String| match warning {
+                Some(note) => format!("{note}: {message}"),
+                None => message,
+            };
             let mut rendered = Vec::with_capacity(argv.len());
             for element in argv {
                 rendered.push(render(element, params)?);
@@ -1104,7 +1652,7 @@ fn run_action(
                 Err(SystemError::CommandNotFound(program)) => {
                     let message = format!("`{program}` is not available on this host");
                     if *failure == FailurePolicy::Ignore || *failure == FailurePolicy::Warn {
-                        record.warnings.push(message.clone());
+                        record.warnings.push(warn_message(message.clone()));
                         return Ok(ActionResult {
                             ok: true,
                             hard: false,
@@ -1127,11 +1675,12 @@ fn run_action(
                     message: "ok".to_string(),
                 })
             } else {
-                let message = format!(
-                    "exit code {}: {}",
-                    output.exit_code,
-                    excerpt(&output.stderr, 300).unwrap_or_default()
-                );
+                let stderr = sanitized_excerpt(&output.stderr, MESSAGE_EXCERPT_LIMIT);
+                let message = if stderr.is_empty() {
+                    format!("exit code {}", output.exit_code)
+                } else {
+                    format!("exit code {}: {stderr}", output.exit_code)
+                };
                 match failure {
                     FailurePolicy::Fail => Ok(ActionResult {
                         ok: false,
@@ -1139,7 +1688,7 @@ fn run_action(
                         message,
                     }),
                     FailurePolicy::Warn => {
-                        record.warnings.push(message.clone());
+                        record.warnings.push(warn_message(message.clone()));
                         Ok(ActionResult {
                             ok: true,
                             hard: false,
@@ -1246,7 +1795,7 @@ fn run_action(
                 message: if output.exit_code == 0 {
                     "enabled".to_string()
                 } else {
-                    format!("systemctl failed (exit {})", output.exit_code)
+                    systemctl_action_failure(&output)
                 },
             })
         }
@@ -1264,7 +1813,7 @@ fn run_action(
                 message: if output.exit_code == 0 {
                     "restarted".to_string()
                 } else {
-                    format!("systemctl failed (exit {})", output.exit_code)
+                    systemctl_action_failure(&output)
                 },
             })
         }
@@ -1282,7 +1831,7 @@ fn run_action(
                 message: if output.exit_code == 0 {
                     "reloaded".to_string()
                 } else {
-                    format!("systemctl failed (exit {})", output.exit_code)
+                    systemctl_action_failure(&output)
                 },
             })
         }
@@ -1310,7 +1859,7 @@ fn run_action(
                 message: if output.exit_code == 0 {
                     "disabled".to_string()
                 } else {
-                    format!("systemctl failed (exit {})", output.exit_code)
+                    systemctl_action_failure(&output)
                 },
             })
         }
@@ -1428,7 +1977,22 @@ pub fn apply(
     config: &toml::Table,
     options: &ApplyOptions,
 ) -> Result<ApplyOutcome, EngineError> {
+    apply_with_progress(system, rules, profile, config, options, None)
+}
+
+/// [apply](fn.apply.html) with a progress callback: `PhaseStart` for each
+/// rule's audit / act / verify phases and `RuleDone` when its final status
+/// is known.
+pub fn apply_with_progress(
+    system: &dyn System,
+    rules: &[Rule],
+    profile: &ResolvedProfile,
+    config: &toml::Table,
+    options: &ApplyOptions,
+    progress: Option<&dyn Fn(ProgressEvent)>,
+) -> Result<ApplyOutcome, EngineError> {
     let selected = select_rules(rules, profile, options.only.as_deref())?;
+    let total = selected.len();
 
     if !options.dry_run {
         let needs_root = selected.iter().any(|r| r.requires_root);
@@ -1459,13 +2023,42 @@ pub fn apply(
     let mut records: Vec<RuleRecord> = Vec::new();
     let mut temp_counter = 0usize;
 
-    for rule in selected {
+    for (index, rule) in selected.into_iter().enumerate() {
+        emit(progress, {
+            ProgressEvent::PhaseStart {
+                rule_id: rule.id.clone(),
+                index,
+                total,
+                phase: Phase::Audit,
+            }
+        });
         let mut record = RuleRecord::new(rule);
         if let Some(reason) = skip_reason(rule, system, profile) {
             record.status = RuleStatus::Skipped;
             record.message = reason;
+            emit(progress, {
+                ProgressEvent::RuleDone {
+                    rule_id: record.id.clone(),
+                    status: record.status,
+                }
+            });
             records.push(record);
             continue;
+        }
+        if let Some(guard) = &rule.guard {
+            if let Some((status, message)) = evaluate_guard_into_record(guard, system, &mut record)
+            {
+                record.status = status;
+                record.message = message;
+                emit(progress, {
+                    ProgressEvent::RuleDone {
+                        rule_id: record.id.clone(),
+                        status: record.status,
+                    }
+                });
+                records.push(record);
+                continue;
+            }
         }
         let params = resolve_params(&rule.params, profile.rule_params.get(&rule.id), config);
 
@@ -1478,6 +2071,12 @@ pub fn apply(
             Err(e) => {
                 record.status = RuleStatus::Error;
                 record.message = e.to_string();
+                emit(progress, {
+                    ProgressEvent::RuleDone {
+                        rule_id: record.id.clone(),
+                        status: record.status,
+                    }
+                });
                 records.push(record);
                 continue;
             }
@@ -1485,6 +2084,12 @@ pub fn apply(
         if record.passed_audit() {
             record.status = RuleStatus::Pass;
             record.message = "already compliant".to_string();
+            emit(progress, {
+                ProgressEvent::RuleDone {
+                    rule_id: record.id.clone(),
+                    status: record.status,
+                }
+            });
             records.push(record);
             continue;
         }
@@ -1493,12 +2098,26 @@ pub fn apply(
             record.status = RuleStatus::Failed;
             record.message =
                 "not compliant and the rule has no remediation (audit-only rule)".to_string();
+            emit(progress, {
+                ProgressEvent::RuleDone {
+                    rule_id: record.id.clone(),
+                    status: record.status,
+                }
+            });
             records.push(record);
             continue;
         };
 
         // Phase 2 — act (or just report the plan in a dry run).
         if options.dry_run {
+            emit(progress, {
+                ProgressEvent::PhaseStart {
+                    rule_id: rule.id.clone(),
+                    index,
+                    total,
+                    phase: Phase::Act,
+                }
+            });
             let mut planned = Vec::new();
             let mut plan_failed = false;
             for action in &apply.actions {
@@ -1517,6 +2136,12 @@ pub fn apply(
                 RuleStatus::Planned
             };
             record.message = planned.join("; ");
+            emit(progress, {
+                ProgressEvent::RuleDone {
+                    rule_id: record.id.clone(),
+                    status: record.status,
+                }
+            });
             records.push(record);
             continue;
         }
@@ -1532,11 +2157,25 @@ pub fn apply(
             {
                 record.status = RuleStatus::Failed;
                 record.message = format!("ssh access pre-flight failed: {message}");
+                emit(progress, {
+                    ProgressEvent::RuleDone {
+                        rule_id: record.id.clone(),
+                        status: record.status,
+                    }
+                });
                 records.push(record);
                 continue;
             }
         }
 
+        emit(progress, {
+            ProgressEvent::PhaseStart {
+                rule_id: rule.id.clone(),
+                index,
+                total,
+                phase: Phase::Act,
+            }
+        });
         let mut action_failed = None;
         let mut engine_error: Option<String> = None;
         for action in &apply.actions {
@@ -1564,6 +2203,14 @@ pub fn apply(
 
         // Phase 3 — verify: re-check the rule's own verification checks
         // (or its audit when no explicit verify block exists).
+        emit(progress, {
+            ProgressEvent::PhaseStart {
+                rule_id: rule.id.clone(),
+                index,
+                total,
+                phase: Phase::Verify,
+            }
+        });
         let verify_checks = rule
             .verify
             .as_ref()
@@ -1595,6 +2242,12 @@ pub fn apply(
                 .unwrap_or_else(|| "verification failed".to_string());
             record.message = format!("verification failed: {first_fail}");
         }
+        emit(progress, {
+            ProgressEvent::RuleDone {
+                rule_id: record.id.clone(),
+                status: record.status,
+            }
+        });
         records.push(record);
     }
 

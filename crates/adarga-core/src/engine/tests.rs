@@ -1284,3 +1284,1160 @@ mode = "0644"
     let owner = system.file_owner("/etc/banner.conf").unwrap();
     assert_eq!(owner.user_name.as_deref(), Some("root"));
 }
+
+#[test]
+fn audit_with_progress_reports_phase_and_done_events() {
+    let system = MockSystem::new();
+    let rules = vec![banner_rule()];
+
+    let events = std::cell::RefCell::new(Vec::new());
+    let outcome = audit_with_progress(
+        &system,
+        &rules,
+        &base_profile(),
+        &empty_config(),
+        None,
+        Some(&|event| events.borrow_mut().push(event)),
+    )
+    .unwrap();
+    let events = events.into_inner();
+
+    assert!(!outcome.all_passed());
+    assert_eq!(
+        events,
+        vec![
+            ProgressEvent::PhaseStart {
+                rule_id: "banner.legal".to_string(),
+                index: 0,
+                total: 1,
+                phase: Phase::Audit,
+            },
+            ProgressEvent::RuleDone {
+                rule_id: "banner.legal".to_string(),
+                status: RuleStatus::Failed,
+            },
+        ]
+    );
+}
+
+#[test]
+fn apply_with_progress_reports_audit_act_verify_phases() {
+    let system = MockSystem::new();
+    system.add_file_mode("/etc/issue", "Welcome to the server.\n", 0o644);
+    let rules = vec![banner_rule()];
+
+    let events = std::cell::RefCell::new(Vec::new());
+    let outcome = apply_with_progress(
+        &system,
+        &rules,
+        &base_profile(),
+        &empty_config(),
+        &opts(None, false),
+        Some(&|event| events.borrow_mut().push(event)),
+    )
+    .unwrap();
+    let events = events.into_inner();
+
+    assert_eq!(outcome.records[0].status, RuleStatus::Fixed);
+    assert_eq!(
+        events,
+        vec![
+            ProgressEvent::PhaseStart {
+                rule_id: "banner.legal".to_string(),
+                index: 0,
+                total: 1,
+                phase: Phase::Audit,
+            },
+            ProgressEvent::PhaseStart {
+                rule_id: "banner.legal".to_string(),
+                index: 0,
+                total: 1,
+                phase: Phase::Act,
+            },
+            ProgressEvent::PhaseStart {
+                rule_id: "banner.legal".to_string(),
+                index: 0,
+                total: 1,
+                phase: Phase::Verify,
+            },
+            ProgressEvent::RuleDone {
+                rule_id: "banner.legal".to_string(),
+                status: RuleStatus::Fixed,
+            },
+        ]
+    );
+}
+
+#[test]
+fn apply_with_progress_reports_compliant_rule_without_act_phase() {
+    // An already-compliant rule finishes in the audit phase.
+    let system = MockSystem::new();
+    system.add_file("/etc/issue", "Authorized uses only. Hello.\n");
+    let rules = vec![banner_rule()];
+
+    let events = std::cell::RefCell::new(Vec::new());
+    apply_with_progress(
+        &system,
+        &rules,
+        &base_profile(),
+        &empty_config(),
+        &opts(None, false),
+        Some(&|event| events.borrow_mut().push(event)),
+    )
+    .unwrap();
+    let events = events.into_inner();
+
+    assert_eq!(events.len(), 2);
+    assert!(
+        matches!(
+            &events[0],
+            ProgressEvent::PhaseStart {
+                phase: Phase::Audit,
+                ..
+            }
+        ),
+        "unexpected first event: {:?}",
+        events[0]
+    );
+    assert_eq!(
+        events[1],
+        ProgressEvent::RuleDone {
+            rule_id: "banner.legal".to_string(),
+            status: RuleStatus::Pass,
+        }
+    );
+}
+
+#[test]
+fn progress_callback_panics_do_not_abort_the_run() {
+    // A panicking UI callback must never leave applied changes without a
+    // journal: the engine contains the unwind and keeps processing.
+    let system = MockSystem::new();
+    system.add_file_mode("/etc/issue", "Welcome to the server.\n", 0o644);
+    let rules = vec![banner_rule()];
+
+    let outcome = apply_with_progress(
+        &system,
+        &rules,
+        &base_profile(),
+        &empty_config(),
+        &opts(None, false),
+        Some(&|_event| panic!("UI layer exploded")),
+    )
+    .unwrap();
+
+    // The run completed and was journalled despite the panicking callback.
+    assert_eq!(outcome.records[0].status, RuleStatus::Fixed);
+    let run_id = outcome.run_id.expect("run journalled");
+    let run_dir = journal::run_dir(STATE_ROOT, &run_id);
+    let record = journal::load_manifest(&system, &run_dir).unwrap();
+    assert_eq!(record.rules[0].status, RuleStatus::Fixed);
+}
+
+// ---------------------------------------------------------------------------
+// UFW default policy check (diagnosed false negative)
+// ---------------------------------------------------------------------------
+
+fn ufw_rule() -> Rule {
+    Rule::from_toml_str(
+        r#"
+id = "firewall.ufw"
+title = "Perimeter firewall (UFW)"
+description = "UFW defaults."
+severity = "high"
+
+[[audit.checks]]
+type = "ufw_status"
+incoming = "deny"
+outgoing = "allow"
+"#,
+    )
+    .unwrap()
+}
+
+fn audit_ufw(stdout: &str) -> crate::journal::RuleRecord {
+    let mut system = MockSystem::new();
+    system.add_command(
+        &["ufw", "status", "verbose"],
+        CommandOutput::with_stdout(0, stdout),
+    );
+    let outcome = audit(
+        &system,
+        &[ufw_rule()],
+        &base_profile(),
+        &empty_config(),
+        None,
+    )
+    .unwrap();
+    outcome.records[0].clone()
+}
+
+#[test]
+fn ufw_status_accepts_active_defaults_with_optional_routed_suffix() {
+    for stdout in [
+        "Status: active\nDefault: deny (incoming), allow (outgoing), deny (routed)\n",
+        "Status: active\nDefault: deny (incoming), allow (outgoing), disabled (routed)\n",
+        // Older output without the routed suffix, and extra spacing.
+        "Status: active\nDefault: deny (incoming), allow (outgoing)\n",
+        "Status:   active  \n   Default:   deny  (incoming) ,  allow (outgoing),   disabled (routed)  \n",
+    ] {
+        let record = audit_ufw(stdout);
+        assert_eq!(
+            record.status,
+            RuleStatus::Pass,
+            "output should pass: {stdout:?} -> {}",
+            record.message
+        );
+        assert!(record.checks[0].detail.contains("Status: active"), "{stdout:?}");
+    }
+}
+
+#[test]
+fn ufw_status_rejects_inactive_swapped_and_unknown_output() {
+    let cases: [(&str, &str); 6] = [
+        (
+            "Status: inactive\nDefault: deny (incoming), allow (outgoing)\n",
+            "firewall is inactive",
+        ),
+        (
+            "Status: active\nDefault: allow (incoming), deny (outgoing)\n",
+            "expected `deny` (incoming), found `allow` (incoming)",
+        ),
+        (
+            // The right wording in another line must never satisfy it.
+            "Status: active\nDefault: allow (incoming), deny (outgoing)\nNote: Default: deny (incoming), allow (outgoing)\n",
+            "expected `deny` (incoming)",
+        ),
+        ("Status: active\n", "no `Default:` line"),
+        ("Status: active\nDefault: deny (incoming), allow (outgoing)\nDefault: deny (incoming), allow (outgoing)\n", "multiple `Default:` lines"),
+        ("something unknown\n", "no `Status:` line"),
+    ];
+    for (stdout, expected) in cases {
+        let record = audit_ufw(stdout);
+        assert_eq!(record.status, RuleStatus::Failed, "{stdout:?}");
+        let message = &record.message;
+        assert!(
+            message.contains(expected),
+            "expected `{expected}` in `{message}` for {stdout:?}"
+        );
+    }
+}
+
+#[test]
+fn ufw_status_fails_on_nonzero_exit_or_missing_binary() {
+    let mut system = MockSystem::new();
+    system.add_command(
+        &["ufw", "status", "verbose"],
+        CommandOutput {
+            exit_code: 1,
+            stdout: "Status: active\nDefault: deny (incoming), allow (outgoing)\n".to_string(),
+            stderr: "ERROR: You need to be root to run this script".to_string(),
+        },
+    );
+    let outcome = audit(
+        &system,
+        &[ufw_rule()],
+        &base_profile(),
+        &empty_config(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(outcome.records[0].status, RuleStatus::Failed);
+    assert!(outcome.records[0]
+        .message
+        .contains("`ufw status verbose` failed (exit 1: ERROR: You need to be root"));
+    // The command output is recorded as evidence.
+    assert_eq!(outcome.records[0].commands[0].exit_code, 1);
+
+    // No programmed command: ufw is not available on the host.
+    let empty = MockSystem::new();
+    let outcome = audit(
+        &empty,
+        &[ufw_rule()],
+        &base_profile(),
+        &empty_config(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(outcome.records[0].status, RuleStatus::Failed);
+    assert!(outcome.records[0]
+        .message
+        .contains("`ufw` is not available"));
+}
+
+// ---------------------------------------------------------------------------
+// Sudo policy validation: visudo-rs incompatibility, invalid syntax and the
+// classic visudo acceptance path.
+// ---------------------------------------------------------------------------
+
+fn sudo_policy_rule() -> Rule {
+    Rule::from_toml_str(
+        r##"
+id = "sudo.policy"
+title = "sudo policy hardening"
+description = "Hardens sudo defaults."
+severity = "high"
+
+[[audit.checks]]
+type = "file_contains"
+path = "/etc/sudoers.d/10-hardening"
+all = [
+    "Defaults env_reset",
+    "Defaults use_pty",
+    "Defaults log_input",
+    "Defaults log_output",
+    "Defaults iolog_dir=/var/log/sudo-io",
+    "Defaults timestamp_timeout=15",
+]
+
+[[audit.checks]]
+type = "file_mode"
+path = "/etc/sudoers.d/10-hardening"
+mode = "0440"
+
+[[apply.actions]]
+type = "write_file"
+path = "/etc/sudoers.d/10-hardening"
+mode = "0440"
+validate = { command = ["visudo", "-cf", "{path}"], mode = "before" }
+content = """# Managed by adarga (rule sudo.policy)
+Defaults env_reset
+Defaults secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
+Defaults use_pty
+Defaults log_input
+Defaults log_output
+Defaults iolog_dir=/var/log/sudo-io
+Defaults timestamp_timeout=15
+"""
+"##,
+    )
+    .unwrap()
+}
+
+fn sudo_system(visudo_output: CommandOutput) -> MockSystem {
+    let mut system = MockSystem::new();
+    system.add_file_mode("/etc/sudoers.d/10-hardening", "# original policy\n", 0o440);
+    system.add_command_prefix(&["visudo", "-cf"], visudo_output);
+    system
+}
+
+#[test]
+fn sudo_visudo_rs_incompatibility_fails_explicitly_and_installs_nothing() {
+    let mut system = sudo_system(CommandOutput {
+        exit_code: 1,
+        stdout: String::new(),
+        stderr: "syntax error: unknown setting: 'log_input'\nunknown setting: 'log_output'"
+            .to_string(),
+    });
+    // Also program a validator for the classic implementation name: adarga
+    // must NEVER switch validators to dodge the policy.
+    system.add_command(
+        &["/usr/sbin/visudo.ws", "-cf"],
+        CommandOutput::with_stdout(0, "parsed OK\n"),
+    );
+    let outcome = apply(
+        &system,
+        &[sudo_policy_rule()],
+        &base_profile(),
+        &empty_config(),
+        &opts(None, false),
+    )
+    .unwrap();
+    let record = &outcome.records[0];
+    assert_eq!(record.status, RuleStatus::Failed);
+    assert!(
+        record.message.contains("validation incompatible"),
+        "{}",
+        record.message
+    );
+    assert!(record.message.contains("visudo-rs"), "{}", record.message);
+    assert!(record.message.contains("log_input"), "{}", record.message);
+    assert!(record.message.contains("log_output"), "{}", record.message);
+    assert!(
+        record.message.contains("NOT installed"),
+        "{}",
+        record.message
+    );
+    assert!(
+        record.message.contains("full policy was kept"),
+        "{}",
+        record.message
+    );
+    // The original file is untouched and no weakened candidate was written.
+    assert_eq!(
+        system.read_file("/etc/sudoers.d/10-hardening").unwrap(),
+        "# original policy\n"
+    );
+    assert!(system
+        .files
+        .borrow()
+        .keys()
+        .all(|path| !path.contains("/validate/")));
+    // Only the configured validator ran; no alternative was substituted.
+    let validators: Vec<_> = system
+        .commands_run()
+        .into_iter()
+        .filter(|argv| argv.first().map(String::as_str) == Some("visudo"))
+        .collect();
+    assert_eq!(validators.len(), 1);
+    assert!(validators[0][2].contains("/validate/"));
+}
+
+#[test]
+fn sudo_invalid_syntax_reports_failure_and_keeps_file() {
+    let system = sudo_system(CommandOutput {
+        exit_code: 1,
+        stdout: String::new(),
+        stderr: "syntax error: unmatched ')' at line 4\x1b[2J".to_string(),
+    });
+    let outcome = apply(
+        &system,
+        &[sudo_policy_rule()],
+        &base_profile(),
+        &empty_config(),
+        &opts(None, false),
+    )
+    .unwrap();
+    let record = &outcome.records[0];
+    assert_eq!(record.status, RuleStatus::Failed);
+    assert!(record.message.contains("validation failed (exit 1)"));
+    assert!(record.message.contains("unmatched ')'"));
+    // Control characters from validator output are stripped.
+    assert!(!record.message.contains('\u{1b}'));
+    assert_eq!(
+        system.read_file("/etc/sudoers.d/10-hardening").unwrap(),
+        "# original policy\n"
+    );
+    assert!(system
+        .files
+        .borrow()
+        .keys()
+        .all(|path| !path.contains("/validate/")));
+}
+
+#[test]
+fn sudo_classic_visudo_acceptance_installs_full_policy() {
+    let system = sudo_system(CommandOutput::with_stdout(0, "parsed OK\n"));
+    let outcome = apply(
+        &system,
+        &[sudo_policy_rule()],
+        &base_profile(),
+        &empty_config(),
+        &opts(None, false),
+    )
+    .unwrap();
+    let record = &outcome.records[0];
+    assert_eq!(record.status, RuleStatus::Fixed, "{}", record.message);
+    let installed = system.read_file("/etc/sudoers.d/10-hardening").unwrap();
+    for directive in [
+        "Defaults env_reset",
+        "Defaults use_pty",
+        "Defaults log_input",
+        "Defaults log_output",
+        "Defaults iolog_dir=/var/log/sudo-io",
+        "Defaults timestamp_timeout=15",
+    ] {
+        assert!(installed.contains(directive), "missing {directive}");
+    }
+    assert_eq!(
+        system.file_mode("/etc/sudoers.d/10-hardening").unwrap(),
+        0o440
+    );
+    // Validation ran against the temporary candidate and the temp file was
+    // removed.
+    let validate_calls: Vec<_> = system
+        .commands_run()
+        .into_iter()
+        .filter(|argv| argv.first().map(String::as_str) == Some("visudo"))
+        .collect();
+    assert_eq!(validate_calls.len(), 1);
+    assert!(validate_calls[0][2].contains("/validate/"));
+    assert!(system
+        .files
+        .borrow()
+        .keys()
+        .all(|path| !path.contains("/validate/")));
+}
+
+// ---------------------------------------------------------------------------
+// ClamAV: package/service state separate from the freshclam outcome
+// ---------------------------------------------------------------------------
+
+fn clamav_rule() -> Rule {
+    Rule::from_toml_str(
+        r#"
+id = "clamav.daemon"
+title = "Antimalware (ClamAV daemon)"
+description = "ClamAV daemon."
+severity = "medium"
+
+[[audit.checks]]
+type = "package_installed"
+name = "clamav-daemon"
+
+[[audit.checks]]
+type = "service_active"
+name = "clamav-daemon"
+
+[[apply.actions]]
+type = "install_packages"
+names = ["clamav", "clamav-daemon"]
+
+[[apply.actions]]
+type = "command"
+argv = ["freshclam"]
+failure = "warn"
+unless_service_active = "clamav-freshclam"
+warning = "freshclam reported an error; ClamAV signature freshness was NOT verified by this run (this warning does not show whether signatures are up to date or stale)"
+skipped_warning = "freshclam was not run because the clamav-freshclam updater service is active; ClamAV signature freshness was NOT verified by this run"
+
+[[apply.actions]]
+type = "enable_service"
+name = "clamav-daemon"
+"#,
+    )
+    .unwrap()
+}
+
+fn clamav_system(freshclam: CommandOutput) -> MockSystem {
+    let mut system = MockSystem::new();
+    // Package installed throughout.
+    system.add_command(
+        &["dpkg-query", "-W", "-f=${Status}", "clamav-daemon"],
+        CommandOutput::with_stdout(0, "install ok installed\n"),
+    );
+    // Service inactive during audit, active during verification.
+    system.add_command_sequence(
+        &["systemctl", "is-active", "--quiet", "clamav-daemon"],
+        vec![
+            CommandOutput {
+                exit_code: 3,
+                stdout: String::new(),
+                stderr: "inactive".to_string(),
+            },
+            CommandOutput::with_stdout(0, ""),
+        ],
+    );
+    system.add_command(
+        &["systemctl", "is-enabled", "--quiet", "clamav-daemon"],
+        CommandOutput::with_stdout(1, ""),
+    );
+    system.add_command(
+        &["apt-get", "install", "-y", "clamav", "clamav-daemon"],
+        CommandOutput::with_stdout(0, "ok"),
+    );
+    system.add_command(
+        &["systemctl", "enable", "--now", "clamav-daemon"],
+        CommandOutput::with_stdout(0, ""),
+    );
+    // The clamav-freshclam updater is not active unless a test says so.
+    system.add_command(
+        &["systemctl", "is-active", "--quiet", "clamav-freshclam"],
+        CommandOutput::with_stdout(3, ""),
+    );
+    system.add_command(&["freshclam"], freshclam);
+    system
+}
+
+#[test]
+fn clamav_successful_signature_update_has_no_warning() {
+    let system = clamav_system(CommandOutput::with_stdout(
+        0,
+        "daily.cvd downloaded and validated\n",
+    ));
+    let outcome = apply(
+        &system,
+        &[clamav_rule()],
+        &base_profile(),
+        &empty_config(),
+        &opts(None, false),
+    )
+    .unwrap();
+    let record = &outcome.records[0];
+    assert_eq!(record.status, RuleStatus::Fixed, "{}", record.message);
+    assert!(record.warnings.is_empty(), "{:?}", record.warnings);
+    assert!(record.post_checks.iter().all(|c| c.passed));
+    assert!(record
+        .commands
+        .iter()
+        .any(|c| c.argv == "freshclam" && c.exit_code == 0));
+}
+
+#[test]
+fn clamav_freshclam_warning_states_signatures_are_not_verified() {
+    let system = clamav_system(CommandOutput {
+        exit_code: 2,
+        stdout: String::new(),
+        stderr:
+            "ERROR: Problem with internal logger (UpdateLogFile = /var/log/clamav/freshclam.log)\n"
+                .to_string(),
+    });
+    let outcome = apply(
+        &system,
+        &[clamav_rule()],
+        &base_profile(),
+        &empty_config(),
+        &opts(None, false),
+    )
+    .unwrap();
+    let record = &outcome.records[0];
+    // Package and service are verified; the freshclam failure is a warning.
+    assert_eq!(record.status, RuleStatus::Fixed, "{}", record.message);
+    assert_eq!(record.warnings.len(), 1, "{:?}", record.warnings);
+    let warning = &record.warnings[0];
+    assert!(
+        warning.contains("signature freshness was NOT verified"),
+        "{warning}"
+    );
+    assert!(warning.contains("exit code 2"), "{warning}");
+    assert!(
+        warning.contains("Problem with internal logger"),
+        "{warning}"
+    );
+    // Does not claim the signatures are current or stale, nor invent a cause.
+    let lower = warning.to_lowercase();
+    for forbidden in [
+        "signatures are stale",
+        "signatures were updated",
+        "download failed",
+        "log directory is blocked",
+    ] {
+        assert!(!lower.contains(forbidden), "{warning}");
+    }
+    // The freshclam command evidence is recorded separately.
+    let freshclam = record
+        .commands
+        .iter()
+        .find(|c| c.argv == "freshclam")
+        .expect("freshclam evidence");
+    assert_eq!(freshclam.exit_code, 2);
+    assert!(freshclam
+        .stderr_excerpt
+        .contains("Problem with internal logger"));
+}
+
+#[test]
+fn clamav_active_updater_skips_freshclam_with_an_explicit_warning() {
+    let mut system = clamav_system(CommandOutput::with_stdout(0, "should not run\n"));
+    system.add_command(
+        &["systemctl", "is-active", "--quiet", "clamav-freshclam"],
+        CommandOutput::with_stdout(0, ""),
+    );
+    let outcome = apply(
+        &system,
+        &[clamav_rule()],
+        &base_profile(),
+        &empty_config(),
+        &opts(None, false),
+    )
+    .unwrap();
+    let record = &outcome.records[0];
+    assert_eq!(record.status, RuleStatus::Fixed, "{}", record.message);
+    assert!(
+        !system
+            .commands_run()
+            .iter()
+            .any(|argv| argv == &vec!["freshclam".to_string()]),
+        "freshclam must not run while the updater service is active"
+    );
+    let warning = record.warnings.join("\n");
+    assert!(warning.contains("freshclam was not run"), "{warning}");
+    assert!(warning.contains("NOT verified"), "{warning}");
+    assert!(warning.contains("clamav-freshclam"), "{warning}");
+    // The updater probe is recorded as evidence; nothing restarts services.
+    assert!(record
+        .commands
+        .iter()
+        .any(|c| c.argv == "systemctl is-active --quiet clamav-freshclam"));
+    assert!(!system
+        .commands_run()
+        .iter()
+        .any(|argv| argv.first().map(String::as_str) == Some("systemctl")
+            && argv.get(1).map(String::as_str) == Some("restart")));
+
+    // Audit also skips launching freshclam (audit never runs commands
+    // anyway) and reports the skipped warning only on apply; the audit of
+    // package/service stays clean when the service is active.
+    let mut audit_system = MockSystem::new();
+    audit_system.add_command(
+        &["dpkg-query", "-W", "-f=${Status}", "clamav-daemon"],
+        CommandOutput::with_stdout(0, "install ok installed\n"),
+    );
+    audit_system.add_command(
+        &["systemctl", "is-active", "--quiet", "clamav-daemon"],
+        CommandOutput::with_stdout(0, ""),
+    );
+    let outcome = audit(
+        &audit_system,
+        &[clamav_rule()],
+        &base_profile(),
+        &empty_config(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(outcome.records[0].status, RuleStatus::Pass);
+}
+
+#[test]
+fn clamav_service_failure_is_fail_with_sanitized_stderr() {
+    let mut system = clamav_system(CommandOutput::with_stdout(0, ""));
+    network_failure(&mut system);
+    let outcome = apply(
+        &system,
+        &[clamav_rule()],
+        &base_profile(),
+        &empty_config(),
+        &opts(None, false),
+    )
+    .unwrap();
+    let record = &outcome.records[0];
+    assert_eq!(record.status, RuleStatus::Failed);
+    assert!(
+        record.message.contains("systemctl failed (exit 1)"),
+        "{}",
+        record.message
+    );
+    assert!(
+        record.message.contains("Failed to enable unit"),
+        "{}",
+        record.message
+    );
+    assert!(!record.message.contains('\u{1b}'));
+    // The service finding is reported as a failed verification check too.
+    assert!(record
+        .post_checks
+        .iter()
+        .any(|c| !c.passed && c.detail.contains("unit not found (systemctl exit 4)")));
+}
+
+fn network_failure(system: &mut MockSystem) {
+    // Service never becomes active and enabling it fails with control
+    // characters and long output that must be bounded and sanitized.
+    system.add_command_sequence(
+        &["systemctl", "is-active", "--quiet", "clamav-daemon"],
+        vec![
+            CommandOutput {
+                exit_code: 4,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            CommandOutput {
+                exit_code: 4,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+        ],
+    );
+    system.add_command(
+        &["systemctl", "enable", "--now", "clamav-daemon"],
+        CommandOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: format!(
+                "Failed to enable unit: \u{1b}[31mUnit clamav-daemon.service not found\u{1b}[0m {}",
+                "x".repeat(400)
+            ),
+        },
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Time synchronisation: alternative provider guard and systemctl causes
+// ---------------------------------------------------------------------------
+
+fn timesync_rule() -> Rule {
+    Rule::from_toml_str(
+        r##"
+id = "timesync.timesyncd"
+title = "Time synchronisation (systemd-timesyncd)"
+description = "timesyncd policy."
+severity = "medium"
+
+[guard]
+provider_services = ["chrony", "ntp"]
+synchronized_argv = ["timedatectl", "show", "-p", "NTPSynchronized", "--value"]
+synchronized_value = "yes"
+skip_message = "alternative NTP provider `{provider}` is active and the clock is synchronised; the systemd-timesyncd-specific policy does not apply and no configuration was changed"
+conflict_message = "alternative NTP provider `{provider}` is active but clock synchronisation could not be verified; the systemd-timesyncd-specific policy was not applied and no service was started or configuration written"
+
+[[audit.checks]]
+type = "file_contains"
+path = "/etc/systemd/timesyncd.conf.d/99-adarga.conf"
+all = ["NTP=ntp.ubuntu.com"]
+
+[[audit.checks]]
+type = "service_active"
+name = "systemd-timesyncd"
+
+[[audit.checks]]
+type = "service_enabled"
+name = "systemd-timesyncd"
+
+[[apply.actions]]
+type = "write_file"
+path = "/etc/systemd/timesyncd.conf.d/99-adarga.conf"
+mode = "0644"
+content = """# Managed by adarga
+[Time]
+NTP=ntp.ubuntu.com
+"""
+
+[[apply.actions]]
+type = "enable_service"
+name = "systemd-timesyncd"
+
+[[apply.actions]]
+type = "restart_service"
+name = "systemd-timesyncd"
+"##,
+    )
+    .unwrap()
+}
+
+fn timesync_system_with_timesyncd_absent() -> MockSystem {
+    let mut system = MockSystem::new();
+    // No alternative provider active.
+    system.add_command(
+        &["systemctl", "is-active", "--quiet", "chrony"],
+        CommandOutput::with_stdout(4, ""),
+    );
+    system.add_command(
+        &["systemctl", "is-active", "--quiet", "ntp"],
+        CommandOutput::with_stdout(4, ""),
+    );
+    system.add_command(
+        &["systemctl", "is-active", "--quiet", "systemd-timesyncd"],
+        CommandOutput {
+            exit_code: 4,
+            stdout: String::new(),
+            stderr: "Failed to get unit file state for systemd-timesyncd.service".to_string(),
+        },
+    );
+    system.add_command(
+        &["systemctl", "is-enabled", "--quiet", "systemd-timesyncd"],
+        CommandOutput::with_stdout(4, ""),
+    );
+    system
+}
+
+#[test]
+fn timesync_passes_when_timesyncd_is_configured_active_and_enabled() {
+    let mut system = MockSystem::new();
+    system.add_file(
+        "/etc/systemd/timesyncd.conf.d/99-adarga.conf",
+        "[Time]\nNTP=ntp.ubuntu.com\n",
+    );
+    system.add_command(
+        &["systemctl", "is-active", "--quiet", "chrony"],
+        CommandOutput::with_stdout(4, ""),
+    );
+    system.add_command(
+        &["systemctl", "is-active", "--quiet", "ntp"],
+        CommandOutput::with_stdout(4, ""),
+    );
+    system.add_command(
+        &["systemctl", "is-active", "--quiet", "systemd-timesyncd"],
+        CommandOutput::with_stdout(0, ""),
+    );
+    system.add_command(
+        &["systemctl", "is-enabled", "--quiet", "systemd-timesyncd"],
+        CommandOutput::with_stdout(0, ""),
+    );
+    let outcome = audit(
+        &system,
+        &[timesync_rule()],
+        &base_profile(),
+        &empty_config(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(outcome.records[0].status, RuleStatus::Pass);
+}
+
+#[test]
+fn timesync_skips_when_alternative_provider_is_active_and_clock_verified() {
+    let mut system = timesync_system_with_timesyncd_absent();
+    system.add_command(
+        &["systemctl", "is-active", "--quiet", "chrony"],
+        CommandOutput::with_stdout(0, ""),
+    );
+    system.add_command(
+        &["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
+        CommandOutput::with_stdout(0, "yes\n"),
+    );
+    let outcome = audit(
+        &system,
+        &[timesync_rule()],
+        &base_profile(),
+        &empty_config(),
+        None,
+    )
+    .unwrap();
+    let record = &outcome.records[0];
+    assert_eq!(record.status, RuleStatus::Skipped);
+    assert!(record.message.contains("chrony"), "{}", record.message);
+    assert!(
+        record.message.contains("synchronised"),
+        "{}",
+        record.message
+    );
+    assert!(
+        record
+            .message
+            .contains("systemd-timesyncd-specific policy does not apply"),
+        "{}",
+        record.message
+    );
+    // Skipped, never PASS: success of the timesyncd policy is not inferred.
+    assert_eq!(record.checks.len(), 1);
+    assert_eq!(record.checks[0].summary, "external provider guard");
+    assert!(record.checks[0].passed);
+
+    // Apply must not write configuration or start/stop any service.
+    let outcome = apply(
+        &system,
+        &[timesync_rule()],
+        &base_profile(),
+        &empty_config(),
+        &opts(None, false),
+    )
+    .unwrap();
+    assert_eq!(outcome.records[0].status, RuleStatus::Skipped);
+    assert!(!system.file_exists("/etc/systemd/timesyncd.conf.d/99-adarga.conf"));
+    let dangerous: Vec<_> = system
+        .commands_run()
+        .into_iter()
+        .filter(|argv| {
+            argv.first().map(String::as_str) == Some("systemctl")
+                && matches!(
+                    argv.get(1).map(String::as_str),
+                    Some("enable") | Some("restart") | Some("start") | Some("reload")
+                )
+        })
+        .collect();
+    assert!(
+        dangerous.is_empty(),
+        "no service action expected: {dangerous:?}"
+    );
+}
+
+#[test]
+fn timesync_fails_without_remediation_when_provider_active_but_clock_unverified() {
+    for (sync_output, expected) in [
+        (
+            CommandOutput {
+                exit_code: 0,
+                stdout: "no\n".to_string(),
+                stderr: String::new(),
+            },
+            "not verified",
+        ),
+        (
+            CommandOutput {
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: "\u{1b}[31mFailed to connect to bus\u{1b}[0m".to_string(),
+            },
+            "not verified",
+        ),
+    ] {
+        let mut system = timesync_system_with_timesyncd_absent();
+        system.add_command(
+            &["systemctl", "is-active", "--quiet", "chrony"],
+            CommandOutput::with_stdout(0, ""),
+        );
+        system.add_command(
+            &["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
+            sync_output,
+        );
+        let outcome = apply(
+            &system,
+            &[timesync_rule()],
+            &base_profile(),
+            &empty_config(),
+            &opts(None, false),
+        )
+        .unwrap();
+        let record = &outcome.records[0];
+        assert_eq!(record.status, RuleStatus::Failed);
+        assert!(record.message.contains("chrony"), "{}", record.message);
+        assert!(
+            record.message.contains("could not be verified"),
+            "{}",
+            record.message
+        );
+        assert!(record.message.contains(expected), "{}", record.message);
+        assert!(!record.message.contains('\u{1b}'));
+        // Detected provider is not a verified synchronisation and nothing
+        // was written or started.
+        assert!(!system.file_exists("/etc/systemd/timesyncd.conf.d/99-adarga.conf"));
+        let dangerous: Vec<_> = system
+            .commands_run()
+            .into_iter()
+            .filter(|argv| {
+                argv.first().map(String::as_str) == Some("systemctl")
+                    && matches!(
+                        argv.get(1).map(String::as_str),
+                        Some("enable") | Some("restart") | Some("start") | Some("reload")
+                    )
+            })
+            .collect();
+        assert!(
+            dangerous.is_empty(),
+            "no service action expected: {dangerous:?}"
+        );
+    }
+}
+
+#[test]
+fn timesync_conflict_when_synchronisation_probe_is_unavailable() {
+    let mut system = timesync_system_with_timesyncd_absent();
+    system.add_command(
+        &["systemctl", "is-active", "--quiet", "chrony"],
+        CommandOutput::with_stdout(0, ""),
+    );
+    // timedatectl is not programmed: CommandNotFound.
+    let outcome = audit(
+        &system,
+        &[timesync_rule()],
+        &base_profile(),
+        &empty_config(),
+        None,
+    )
+    .unwrap();
+    let record = &outcome.records[0];
+    assert_eq!(record.status, RuleStatus::Failed);
+    assert!(record.message.contains("timedatectl"), "{}", record.message);
+    assert!(
+        record.message.contains("synchronisation is unverified"),
+        "{}",
+        record.message
+    );
+}
+
+#[test]
+fn timesync_reports_absent_disabled_and_bounded_systemctl_causes() {
+    let system = timesync_system_with_timesyncd_absent();
+    let outcome = audit(
+        &system,
+        &[timesync_rule()],
+        &base_profile(),
+        &empty_config(),
+        None,
+    )
+    .unwrap();
+    let record = &outcome.records[0];
+    assert_eq!(record.status, RuleStatus::Failed);
+    let details: Vec<String> = record
+        .checks
+        .iter()
+        .map(|c| format!("{} — {}", c.summary, c.detail))
+        .collect();
+    let joined = details.join(" | ");
+    assert!(
+        joined.contains(
+            "service active: systemd-timesyncd — not active: unit not found (systemctl exit 4)"
+        ),
+        "{joined}"
+    );
+    assert!(
+        joined.contains(
+            "service enabled: systemd-timesyncd — not enabled: unit not found (systemctl exit 4)"
+        ),
+        "{joined}"
+    );
+
+    // Disabled: is-active exit 3 with stderr, is-enabled exit 1.
+    let mut system = timesync_system_with_timesyncd_absent();
+    system.add_command(
+        &["systemctl", "is-active", "--quiet", "systemd-timesyncd"],
+        CommandOutput {
+            exit_code: 3,
+            stdout: String::new(),
+            stderr: format!("inactive: \u{1b}[33mdead\u{1b}[0m {}", "y".repeat(600)),
+        },
+    );
+    system.add_command(
+        &["systemctl", "is-enabled", "--quiet", "systemd-timesyncd"],
+        CommandOutput::with_stdout(1, ""),
+    );
+    let outcome = audit(
+        &system,
+        &[timesync_rule()],
+        &base_profile(),
+        &empty_config(),
+        None,
+    )
+    .unwrap();
+    let record = &outcome.records[0];
+    assert_eq!(record.status, RuleStatus::Failed);
+    let joined = record
+        .checks
+        .iter()
+        .map(|c| format!("{} — {}", c.summary, c.detail))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(
+        joined.contains(
+            "service active: systemd-timesyncd — not active (systemctl exit 3: inactive: "
+        ),
+        "{joined}"
+    );
+    assert!(joined.contains("dead"), "{joined}");
+    assert!(
+        joined.contains(
+            "service enabled: systemd-timesyncd — not enabled: disabled (systemctl exit 1)"
+        ),
+        "{joined}"
+    );
+    assert!(!joined.contains('\u{1b}'));
+    // The stderr excerpt in the check detail is bounded.
+    let active_detail = record
+        .checks
+        .iter()
+        .find(|c| c.summary == "service active: systemd-timesyncd")
+        .unwrap();
+    assert!(
+        active_detail.detail.chars().count() < 450,
+        "{}",
+        active_detail.detail
+    );
+}
+
+#[test]
+fn timesync_enable_failure_reports_sanitized_stderr() {
+    let mut system = timesync_system_with_timesyncd_absent();
+    system.add_command(
+        &["systemctl", "enable", "--now", "systemd-timesyncd"],
+        CommandOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr:
+                "Failed to enable unit: \u{1b}[31mUnit systemd-timesyncd.service not found\u{1b}[0m"
+                    .to_string(),
+        },
+    );
+    let outcome = apply(
+        &system,
+        &[timesync_rule()],
+        &base_profile(),
+        &empty_config(),
+        &opts(None, false),
+    )
+    .unwrap();
+    let record = &outcome.records[0];
+    assert_eq!(record.status, RuleStatus::Failed);
+    assert!(
+        record.message.contains("systemctl failed (exit 1)"),
+        "{}",
+        record.message
+    );
+    assert!(
+        record
+            .message
+            .contains("Unit systemd-timesyncd.service not found"),
+        "{}",
+        record.message
+    );
+    assert!(!record.message.contains('\u{1b}'));
+}

@@ -15,8 +15,9 @@ pub use config::{
     deep_merge, load_config_table, resolve_params, ConfigError, Profile, ResolvedProfile,
 };
 pub use engine::{
-    apply, audit, selected_rule_ids, ApplyOptions, ApplyOutcome, AuditOutcome, EngineError,
-    SnapshotKind,
+    apply, apply_with_progress, audit, audit_with_progress, parse_ufw_status, selected_rule_ids,
+    ApplyOptions, ApplyOutcome, AuditOutcome, EngineError, Phase, ProgressEvent, SnapshotKind,
+    UfwDefaults,
 };
 pub use journal::{
     is_rolled_back, latest_run_dir, list_runs, load_manifest, mark_rolled_back, new_run_id,
@@ -24,10 +25,13 @@ pub use journal::{
     JournalError, RollbackOutcome, RuleRecord, RuleStatus, RunRecord, ServiceOp,
 };
 pub use render::{render, render_when, RenderError};
-pub use report::{count_statuses, html_escape, render_run, ReportError, StatusCounts};
+pub use report::{
+    count_statuses, html_escape, render_run, render_run_with, render_text, render_text_with,
+    ReportError, StatusCounts, TextReportOptions, TEXT_WIDTH,
+};
 pub use rule::{
     Action, Apply, Audit, Check, CommandExpect, FailurePolicy, Packages, Preflight, Refs, Rule,
-    RuleError, Severity, Validate, ValidateMode, RULE_SCHEMA_VERSION,
+    RuleError, RuleGuard, Severity, Validate, ValidateMode, RULE_SCHEMA_VERSION,
 };
 pub use ssh_access::{
     check_local_requirements, client_key_commands, enforce, install_public_key, sudo_accounts,

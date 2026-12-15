@@ -1,0 +1,28 @@
+adarga  Home / Runs                                                                   profile `base`
+  Run history (1)
+  > 20260101T0000       applied   active      2026-01-01T00:00:00Z
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  0 pass · 0 fixed · 0 fail · 0 skipped   ·   rules: ssh.hardening
+────────────────────────────────────────────────────────────────────────────────────────────────────
+↑↓ Move  Enter Rollback  Esc Back  ? Help
+ready

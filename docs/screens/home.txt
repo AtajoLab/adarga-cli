@@ -1,0 +1,28 @@
+adarga  Home                                                                          profile `base`
+  Check this system
+  Ubuntu 24.04 LTS · Unprivileged
+
+  > View results
+     1 issue to review · 1 of 2 checked
+    Run audit again
+     Read-only · No changes
+    Browse rules
+    Run history
+    System details
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+↑↓ Move  Enter Select  ? Help  q Quit
+ready

@@ -20,11 +20,18 @@ permissions:
 env:
   IMAGE: ghcr.io/atajolab/adarga-cli
 
+# A re-run of the same tag replaces the previous attempt of that tag; other
+# tags are never cancelled.
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: true
+
 jobs:
   resolve-tag:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
+      sha: ${{ steps.sha.outputs.sha }}
     steps:
       - id: tag
         env:
@@ -37,9 +44,39 @@ jobs:
           else
             echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           fi
+      - id: sha
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          # Never trust the dispatch input as a git identity: resolve the
+          # tag through the API to its commit and pin every later checkout
+          # to that commit, so a run always releases the tagged content
+          # even when the input names a stale or moved ref.
+          SHA="$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq '.sha')"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+  prepare-release:
+    needs: resolve-tag
+    runs-on: ubuntu-latest
+    steps:
+      - name: Move the release to draft (or create it as a draft)
+        # Nothing becomes publicly visible until validate-and-publish has
+        # confirmed the exact content, so a tag never shows up without its
+        # assets and never stays half-uploaded in public view.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve-tag.outputs.tag }}
+        run: |
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=true
+          else
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --draft=true --generate-notes --title "adarga $RELEASE_TAG"
+          fi
 
   build:
-    needs: resolve-tag
+    needs: [resolve-tag, prepare-release]
     strategy:
       matrix:
         include:
@@ -50,12 +87,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-tag.outputs.sha }}
       - name: Install Rust toolchain with musl target and cross tools
         run: |
           rustup toolchain install "$(awk -F'"' '/^channel/{print $2}' rust-toolchain.toml)"
           rustup default "$(awk -F'"' '/^channel/{print $2}' rust-toolchain.toml)"
           rustup target add ${{ matrix.target }}
-          sudo apt-get update && sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          # The aarch64 cross-compiler is only needed for the arm64 target.
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
+            sudo apt-get install -y gcc-aarch64-linux-gnu
+          fi
       - name: Build static release binary
         run: cargo build --release --target ${{ matrix.target }}
         env:
@@ -71,10 +114,7 @@ jobs:
             "target/${{ matrix.target }}/release/adarga" \
             "$VERSION" \
             "${{ matrix.deb_arch }}"
-      - name: Attach binary and .deb to the GitHub Release
-        # Plain `gh release upload` against the release of the tag: the
-        # third-party release action inferred the tag from GITHUB_REF, which is
-        # a branch when the workflow is dispatched manually.
+      - name: Attach binary and .deb to the draft release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.resolve-tag.outputs.tag }}
@@ -83,12 +123,13 @@ jobs:
             --repo "$GITHUB_REPOSITORY" --clobber
 
   release-assets:
-    needs: [resolve-tag, build]
+    needs: [resolve-tag, prepare-release, build]
     runs-on: ubuntu-latest
     steps:
-      - name: Check out install.sh
+      - name: Check out install.sh at the tagged commit
         uses: actions/checkout@v4
         with:
+          ref: ${{ needs.resolve-tag.outputs.sha }}
           sparse-checkout: install.sh
           sparse-checkout-cone-mode: false
       - name: Download all release assets and publish SHA256SUMS and install.sh
@@ -97,7 +138,8 @@ jobs:
           mkdir sums
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir sums
           cd sums
-          sha256sum adarga-* > SHA256SUMS
+          # Checksums cover the static binaries and the .deb packages.
+          sha256sum adarga-* adarga_*.deb > SHA256SUMS
           cd ..
           # The installer ships with the release so that servers run the
           # installer of a published version, not a file from a branch.
@@ -108,12 +150,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
 
   container:
-    needs: [resolve-tag, build]
+    needs: [resolve-tag, prepare-release, build]
     runs-on: ubuntu-latest
     steps:
-      - name: Check out the Dockerfile
+      - name: Check out the Dockerfile at the tagged commit
         uses: actions/checkout@v4
         with:
+          ref: ${{ needs.resolve-tag.outputs.sha }}
           sparse-checkout: .github/workflows/image/Dockerfile
           sparse-checkout-cone-mode: false
       - name: Log in to the Container registry
@@ -133,13 +176,119 @@ jobs:
           echo "IMAGE_VERSION=${TAG#v}" >> "$GITHUB_ENV"
         env:
           GH_TOKEN: ${{ github.token }}
+      - name: Decide whether this version owns :latest
+        # Re-running an old tag must not displace :latest, so the tag is
+        # only applied when it is the highest released version.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve-tag.outputs.tag }}
+        run: |
+          HIGHEST="$(printf '%s\n' "$RELEASE_TAG" \
+            "$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 \
+                --json tagName --jq '.[].tagName' | grep -E '^v[0-9]')" \
+            | sort -uV | tail -1)"
+          if [ "$HIGHEST" = "$RELEASE_TAG" ]; then
+            {
+              echo "IMAGE_TAGS<<EOF"
+              echo "${IMAGE}:${IMAGE_VERSION}"
+              echo "${IMAGE}:latest"
+              echo "EOF"
+            } >> "$GITHUB_ENV"
+          else
+            echo "IMAGE_TAGS=${IMAGE}:${IMAGE_VERSION}" >> "$GITHUB_ENV"
+          fi
       - name: Build and push the container image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6.18.0
         with:
           context: image
           push: true
-          tags: |
-            ${{ env.IMAGE }}:${{ env.IMAGE_VERSION }}
-            ${{ env.IMAGE }}:latest
+          tags: ${{ env.IMAGE_TAGS }}
           labels: |
             org.opencontainers.image.source=https://github.com/atajolab/adarga-cli
+
+  validate-and-publish:
+    needs: [resolve-tag, prepare-release, build, release-assets, container]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate the exact release content, then publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve-tag.outputs.tag }}
+          EXPECTED_SHA: ${{ needs.resolve-tag.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # The release must carry exactly the assets this run produced,
+          # built from the commit the tag points to.
+          VERSION="${RELEASE_TAG#v}"
+          EXPECTED_ASSETS="adarga-x86_64-unknown-linux-musl adarga-aarch64-unknown-linux-musl adarga_${VERSION}_amd64.deb adarga_${VERSION}_arm64.deb SHA256SUMS install.sh"
+          mkdir validate && cd validate
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir .
+
+          MISSING=""
+          for asset in $EXPECTED_ASSETS; do
+            [ -f "$asset" ] || MISSING="$MISSING $asset"
+          done
+          [ -z "$MISSING" ] || { echo "FAIL: missing assets:$MISSING" >&2; exit 1; }
+
+          echo "--- binary smoke checks"
+          # gh release download does not preserve the executable bit of
+          # uploaded assets; restore it before running the binaries.
+          chmod +x adarga-x86_64-unknown-linux-musl adarga-aarch64-unknown-linux-musl
+          ./adarga-x86_64-unknown-linux-musl --version | grep -q "adarga $VERSION" || {
+            echo "FAIL: x86_64 binary does not report version $VERSION" >&2; exit 1; }
+          # The aarch64 binary runs only when the runner can execute arm64
+          # (binfmt); otherwise a correct ELF header is the best available
+          # check and a broken cross-build is caught by the checksum
+          # confirmation instead. Exit status 126 marks "cannot execute"
+          # (no binfmt or no exec bit); when the binary does run, its
+          # version must match, never just the ELF header.
+          aarch64_rc=0
+          aarch64_out="$(./adarga-aarch64-unknown-linux-musl --version 2>&1)" || aarch64_rc=$?
+          if [ "$aarch64_rc" -eq 0 ] && printf '%s\n' "$aarch64_out" | grep -q "adarga $VERSION"; then
+            :
+          elif [ "$aarch64_rc" -eq 126 ]; then
+            file adarga-aarch64-unknown-linux-musl | grep -q "ARM aarch64" || {
+              echo "FAIL: aarch64 binary is not an arm64 ELF and does not run" >&2; exit 1; }
+          else
+            echo "FAIL: aarch64 binary ran but does not report version $VERSION (exit $aarch64_rc)" >&2
+            exit 1
+          fi
+
+          echo "--- .deb checks"
+          for deb in adarga_*.deb; do
+            dpkg --info "$deb" >/dev/null || { echo "FAIL: $deb is not a valid package" >&2; exit 1; }
+            # Capture the listing instead of piping into grep -q: with
+            # pipefail, grep -q can stop early and SIGPIPE-kill dpkg-deb,
+            # turning a passing check into a false failure.
+            dpkg_contents="$(dpkg-deb --contents "$deb")" || {
+              echo "FAIL: $deb is not a valid package" >&2; exit 1; }
+            grep -q usr/local/bin/adarga <<<"$dpkg_contents" || {
+              echo "FAIL: $deb does not install the binary at /usr/local/bin" >&2; exit 1; }
+          done
+
+          echo "--- SHA256SUMS covers every published asset and matches"
+          grep -qE 'adarga-x86_64-unknown-linux-musl$' SHA256SUMS
+          grep -qE 'adarga-aarch64-unknown-linux-musl$' SHA256SUMS
+          for deb in adarga_*.deb; do
+            grep -qF " $deb" SHA256SUMS || { echo "FAIL: SHA256SUMS misses $deb" >&2; exit 1; }
+          done
+          sha256sum -c SHA256SUMS >/dev/null
+
+          echo "--- tagged commit matches the release content"
+          COMMIT_SHA="$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq '.sha')"
+          [ "$COMMIT_SHA" = "$EXPECTED_SHA" ] || { echo "FAIL: tag moved to $COMMIT_SHA, expected $EXPECTED_SHA" >&2; exit 1; }
+
+          echo "--- publishing the release"
+          # Only the highest released version may claim :latest; re-running
+          # an older tag must not displace the newest release.
+          HIGHEST="$(printf '%s\n' "$RELEASE_TAG" \
+            "$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 \
+                --json tagName,isDraft --jq '.[] | select(.isDraft|not) | .tagName' \
+                | grep -E '^v[0-9]')" \
+            | sort -uV | tail -1)"
+          if [ "$HIGHEST" = "$RELEASE_TAG" ]; then
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          else
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+          fi
+          echo "Published $RELEASE_TAG"

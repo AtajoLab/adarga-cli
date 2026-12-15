@@ -1,7 +1,7 @@
 schema = 1
 id = "timesync.timesyncd"
 title = "Time synchronisation (systemd-timesyncd)"
-description = "Writes /etc/systemd/timesyncd.conf.d/99-adarga.conf with the configured NTP servers ([timesync] servers in the config, default ntp.ubuntu.com) and enables systemd-timesyncd, so log timestamps are trustworthy for ENS activity-record evidence."
+description = "Writes /etc/systemd/timesyncd.conf.d/99-adarga.conf with the configured NTP servers ([timesync] servers in the config, default ntp.ubuntu.com) and enables systemd-timesyncd, so log timestamps are trustworthy for ENS activity-record evidence. When another NTP provider (chrony, ntp, ntpsec, openntpd) is active the rule never writes configuration or starts services: it is skipped with a stated reason only when the clock is proven synchronised, and fails when synchronisation cannot be verified."
 severity = "medium"
 requires_root = true
 safe_in_container = false
@@ -18,6 +18,13 @@ ccn_stic = ""
 
 [params.timesync]
 servers = ["ntp.ubuntu.com"]
+
+[guard]
+provider_services = ["chrony", "ntp", "ntpsec", "openntpd"]
+synchronized_argv = ["timedatectl", "show", "-p", "NTPSynchronized", "--value"]
+synchronized_value = "yes"
+skip_message = "alternative NTP provider `{provider}` is active and the clock is synchronised; the systemd-timesyncd-specific policy does not apply and no configuration was changed"
+conflict_message = "alternative NTP provider `{provider}` is active but clock synchronisation could not be verified; the systemd-timesyncd-specific policy was not applied and no service was started or configuration written"
 
 [[audit.checks]]
 type = "file_contains"

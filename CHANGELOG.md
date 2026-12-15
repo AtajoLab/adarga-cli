@@ -5,6 +5,82 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0](https://github.com/AtajoLab/adarga-cli/compare/v0.3.0...v0.4.0) (2026-12-15)
+
+
+### Features
+
+* **report:** human terminal text report and phased HTML ([076c04a](https://github.com/AtajoLab/adarga-cli/commit/076c04a9e8e6db61fa731ac7e0ad1fb4e1c48227))
+
+
+### Bug Fixes
+
+* human report and correct UFW, sudo, ClamAV and time sync remediation ([89da967](https://github.com/AtajoLab/adarga-cli/commit/89da967f2bff918df17544565e8c46d3fdb3b8da))
+* **report:** condense human text causes and hide raw diagnostics ([e828474](https://github.com/AtajoLab/adarga-cli/commit/e828474720616f53c5db138f7d443f42bd6a15fb))
+* **rules:** correct UFW, sudo, ClamAV and time sync remediation ([a16d171](https://github.com/AtajoLab/adarga-cli/commit/a16d1711e3578c6322036d9e89d2135460c3af76))
+
+## [0.3.0](https://github.com/AtajoLab/adarga-cli/compare/v0.2.0...v0.3.0) (2026-12-14)
+
+
+### Features
+
+* **cli:** redesign the interactive panel and audit output ([0f0da61](https://github.com/AtajoLab/adarga-cli/commit/0f0da614caa5ee3bcc7db89814e642a529ebfe46))
+
+## [0.2.0](https://github.com/AtajoLab/adarga-cli/compare/v0.1.1...v0.2.0) (2026-12-14)
+
+
+### Features
+
+* **ci:** publish install.sh with every release and document the release installer ([a82a76a](https://github.com/AtajoLab/adarga-cli/commit/a82a76a659c2efa30fdadebdfcd160f67c8ce83a))
+* **ci:** publish install.sh with every release and document the release installer ([43d89c5](https://github.com/AtajoLab/adarga-cli/commit/43d89c57afa87c952cc4c96548a4e237a6a39b0b))
+* **cli,tui:** friendly plain output and designed panel ([6dab07c](https://github.com/AtajoLab/adarga-cli/commit/6dab07ce8b4c06d7324759c6ad53b4731b858b7e))
+* **cli:** redesign audit and apply output with per-rule progress ([77dbfa0](https://github.com/AtajoLab/adarga-cli/commit/77dbfa0188b9e5a9026460d759c2b22c51c3ae7d))
+* **cli:** update command and new-version notice ([2ced562](https://github.com/AtajoLab/adarga-cli/commit/2ced562320ddf35bdd50e8be436e57b63292003a))
+* **cli:** update command with atomic self-replacement ([0e30a93](https://github.com/AtajoLab/adarga-cli/commit/0e30a939e3a09b7426ac17da7fc62657edfc4158))
+* hybrid terminal experience (polished plain output + full-screen panel) ([44ea17c](https://github.com/AtajoLab/adarga-cli/commit/44ea17c109d5bc33f20edade591cb5f41b4e7975))
+
+
+### Bug Fixes
+
+* **ci:** pass the repository to the release dispatch ([61a75fc](https://github.com/AtajoLab/adarga-cli/commit/61a75fcc6541c6f5e264f60a0e56f2f003eae55d))
+* **ci:** pass the repository to the release dispatch ([6bb3b62](https://github.com/AtajoLab/adarga-cli/commit/6bb3b62679d2c90ff10a31b790c54c70e5cce998))
+* **ci:** upload release assets with gh instead of the release action ([742f875](https://github.com/AtajoLab/adarga-cli/commit/742f875040a9e15f6f8cf7c7d275290b7fae1550))
+* **ci:** upload release assets with gh instead of the release action ([ebad032](https://github.com/AtajoLab/adarga-cli/commit/ebad032a51b23363c00c4994493ea59681129beb))
+* **cli,tui,core:** robustness and safety of panel and engine ([dffcaa5](https://github.com/AtajoLab/adarga-cli/commit/dffcaa51951b0bd75a5589d563b64e5ecc3a5fdd))
+* **cli,ui:** readable record table and graceful terminal degradation ([cec5e93](https://github.com/AtajoLab/adarga-cli/commit/cec5e93d7ef13f49edd4a0d7cbddec193004f75b))
+* **cli:** harden update against partial writes, planted symlinks and root-supplied overrides ([a2f2e17](https://github.com/AtajoLab/adarga-cli/commit/a2f2e17d166592eea527b9c55e50bf743f7f9ddd))
+* **cli:** never write escape sequences to non-TTY stdout ([c3a7dd2](https://github.com/AtajoLab/adarga-cli/commit/c3a7dd2e79268e0739151030c576552939c34831))
+
+## [Unreleased]
+
+### Added
+
+- `adarga update`: self-update from the GitHub releases. Without options
+  it resolves the latest release of `AtajoLab/adarga-cli`, downloads the
+  platform binary (same assets as `install.sh`), verifies it against the
+  release `SHA256SUMS` and replaces the running executable atomically,
+  keeping the previous one as `adarga.prev`. `--check` reports only
+  (exit `0` up to date, `10` when newer, `1` on error, `--format json`
+  supported), `--version <tag>` installs a specific release and `--undo`
+  restores the previous binary. 10s network timeout; offline servers get
+  one clear line and exit `1`. HTTP via `ureq` with `rustls` (no
+  OpenSSL), behind a small client trait so tests use a local server.
+- New-version notice in `adarga doctor`: `Update available: X (run:
+  sudo adarga update)`, checked at most once every 24 hours, cached
+  world-readable in `<state-root>/update-check.json`, bounded to 3
+  seconds, never fails the command, and disableable with
+  `ADARGA_NO_UPDATE_CHECK=1` or `[update] check = false`. The critical
+  commands (`audit`, `apply`, `verify`, `rollback`, `report`, `rules`)
+  never perform the check.
+
+### Changed
+
+- **cli:** redesigned plain output — tables for `audit`/`verify`/`rules list`/`rollback`, grouped `doctor` report, summary lines with the next command, consistent palette (TTY + `NO_COLOR` aware, never the only signal), ASCII fallback for symbols, `indicatif` progress for audits and applies, and one-sentence errors with hints plus `--verbose`
+- **tui:** full-screen panel (`adarga` with no arguments or `adarga tui`) — Overview, Rules with text/category filters and a detail pane, rule details, Runs with rollback, live per-rule apply progress — running the real engine on a background thread; terminal always restored on exit, panic and Ctrl-C
+- **core:** `audit_with_progress` / `apply_with_progress` report per-rule plan/act/verify phases through a callback
+
+Non-interactive behaviour is unchanged: flags, exit codes and `--format json` output keep their meaning.
+
 ## [0.1.1](https://github.com/AtajoLab/adarga-cli/compare/v0.1.0...v0.1.1) (2026-12-13)
 
 

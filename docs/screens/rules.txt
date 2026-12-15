@@ -1,0 +1,28 @@
+adarga  Home / Rules                                                                  profile `base`
+  Rules (2) — 0 selected
+  category: all (Tab) · / to filter
+  > FAIL   high   OpenSSH server hardening drop-in
+    SKIP   low    Legal warning banner
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+↑↓ Move  / Filter  Tab Category  Space Select  Enter Details  a Apply  ? Help
+ready

@@ -79,9 +79,72 @@ Static musl binaries for `x86_64` and `aarch64`, `.deb` packages and a
 image is published to `ghcr.io/atajolab/adarga-cli`. See
 [Releases](#releases) below.
 
+## Update
+
+`adarga` can update itself from the GitHub releases. Three commands:
+
+```sh
+adarga update --check   # report only: current and latest version
+adarga update           # download, verify and replace the running binary
+adarga update --undo    # restore the previous binary (kept as adarga.prev)
+```
+
+`adarga update` asks the GitHub API for the latest published release of
+`AtajoLab/adarga-cli`, compares it with the running version and, when
+newer, downloads the binary for this platform (Linux `x86_64` or
+`aarch64`, the same assets and URLs as `install.sh`), verifies it against
+the release `SHA256SUMS` and replaces the running executable atomically:
+the new binary is written to a temporary file in the same directory,
+made executable (`0755`) and renamed over the old one, which is kept as
+`adarga.prev` next to it. A failed download, checksum mismatch or rename
+never breaks the running binary and leaves no temporary files behind.
+Updating a binary in a system location such as `/usr/local/bin` requires
+root: run `sudo adarga update`. `--check` exits `0` when up to date,
+`10` when a newer version exists and `1` on error; `--format json` prints
+`{"current": "...", "latest": "...", "update_available": true}` and
+`--version <tag>` installs a specific release instead of the latest
+(which may be an older version: a deliberate downgrade). `--undo` swaps
+the current binary with `adarga.prev`, so running it twice toggles back
+and forth.
+
+Integrity note: the update trusts the GitHub release origin only. The
+binary and its `SHA256SUMS` come from the same release over HTTPS to
+`github.com`/`api.github.com`, and no signatures are verified, so a
+compromised release could serve a matching malicious pair — the trust
+anchor is this repository's GitHub origin.
+
+`update` needs network access; every call has a 10 second timeout, so an
+offline server gets one clear error line and exit code `1` — never a
+hang or a stack trace. The other commands (`audit`, `apply`, `verify`,
+`rollback`, `report`, `rules`) never touch the network.
+
+### New-version notice
+
+`adarga doctor` shows a notice line when a newer release exists:
+
+```
+Update available: 0.2.0 (run: sudo adarga update)
+```
+
+To keep runs fast and offline-safe, the check runs at most once every
+24 hours and caches the result in `<state-root>/update-check.json`
+(world-readable; it contains only the latest version and the check
+time). It is bounded to 3 seconds and never fails the command. Disable
+either with the `ADARGA_NO_UPDATE_CHECK=1` environment variable or in
+the configuration:
+
+```toml
+[update]
+check = false
+```
+
+(For tests, `ADARGA_RELEASE_API_URL` and `ADARGA_RELEASE_DOWNLOAD_URL`
+override the GitHub endpoints; they are not meant for production use.)
+
 ## Quick start
 
 ```sh
+adarga                          # full-screen panel (audits, applies, rollbacks interactively)
 adarga doctor                    # what kind of host is this?
 adarga audit                     # what is non-compliant? (exit 1 if any rule fails)
 adarga apply --dry-run           # what would change? nothing is written
@@ -99,10 +162,12 @@ adarga rollback --run <run-id>   # undo a run's file changes
 
 1. It runs the audit of the profile first.
 2. It shows the non-compliant rules as a multi-select checklist (rule id,
-   title, severity, ENS/CIS reference) — already-compliant rules are listed
-   separately and are not selectable.
-3. It applies only the confirmed selection, journals the changes, and
-   re-verifies each rule.
+   title, severity, ENS reference), sorted by category so related rules
+   cluster. Every result is colour-coded and ends with a summary line
+   and the exact next command to run.
+3. It applies only the confirmed selection, showing live per-rule
+   progress (plan → act → verify) while the engine runs, then a result
+   table. Rule changes are journalled and each applied rule is re-verified.
 4. When stdin is not a TTY, the command degrades cleanly: it prints the
    non-compliant rules and exits, telling you to pass `--only <rule-id>`
    (repeatable) or `--yes`. `--dry-run` skips the selection entirely and
@@ -190,6 +255,187 @@ effective `AuthorizedKeysFile` to resolve inside the account home; and
 `ssh.hardening` remains skipped inside containers (`safe_in_container =
 false`).
 
+## Terminal experience
+
+adarga is a **hybrid terminal tool**: every command keeps a plain,
+script-friendly text interface, and running `adarga` with no arguments
+(or `adarga tui`) opens a full-screen panel that drives the same engine.
+Nothing the panel does is a mock — audits, applies and rollbacks run
+against the real system, on a background thread, with live progress.
+
+Non-interactive behaviour is unchanged: `adarga audit --format json`,
+`adarga apply --only <id>`, `adarga apply --yes` and
+`adarga report --format text|json|html` keep the same flags, exit codes and
+machine-readable output as before, and nothing writes to the alternate
+screen buffer unless you open the panel.
+
+### Reports (`adarga report`)
+
+`adarga report` only reads the stored run manifest
+(`<state-root>/runs/<id>/manifest.json`): it never runs commands or
+inspects the current host, so a historical report reflects exactly what
+the run recorded.
+
+- **Interactive terminal (no `--format`, no `--out`)** — compact human
+  English text that fits 80 columns and never emits ANSI escapes. The
+  header carries the run, profile, readable date and clear counts;
+  findings are ordered by severity, status and rule name with the
+  recorded brief cause and a single safe read-only next step. `FIXED`
+  rules that carry warnings are highlighted once without repeating the
+  generic success line, and no success is inferred beyond the stored
+  evidence. Raw validator output, temporary candidate paths, configuration
+  fragments and ISO timestamps stay out of this view.
+- **Redirects and pipes** — keep the historical `html` default.
+- **`--format text|json|html`** — always respected. `json` keeps the
+  manifest-compatible machine shape (backup contents stripped).
+- **`--out <path>` without `--format`** — infers `.html`/`.htm`,
+  `.txt`/`.text` or `.json` from the extension; any other extension keeps
+  the previous `html` default.
+- **`--verbose`** — adds standard references, ISO timestamps and the full
+  check/command evidence (including raw validator output and temporary
+  paths) to the text report. They stay out of the default terminal report
+  and are always present in HTML and JSON.
+- **HTML** — separates *Initial state (audit phase)*, *Changes (apply
+  phase)*, *Final verification (verify phase)* and *Warnings (apply
+  phase)* with labelled phases; a phase with no stored evidence says
+  `Not recorded` instead of implying success. All dynamic values are
+  sanitized and HTML-escaped.
+- `NO_COLOR` is honoured (the text report emits no colour sequences at
+  all) and no PDF output is produced.
+
+### Verification limits and evidence scope
+
+- `report` only re-renders what a run stored: it cannot prove the later
+  state of the host, re-run a check or repair missing evidence. A phase
+  with no stored evidence is labelled `Not recorded`.
+- **ClamAV** verifies the package and the daemon service only. Signature
+  freshness is never inferred from an active daemon, a previous download
+  in history, a local `clamdscan --version` (ClamAV 1.5.5 reports only
+  the local version when the `VERSION` command is disabled) or the
+  `RELOAD is disabled` notice. When `freshclam` fails or is skipped
+  because `clamav-freshclam` is already active, the run and the report
+  state explicitly that signature freshness was **NOT verified** without
+  claiming the database is current, stale or blocked. `freshclam` is
+  never launched concurrently with an active updater and log permissions
+  are never changed by this rule.
+- **Time sync** never displaces another provider: when `chrony`, `ntp`,
+  `ntpsec` or `openntpd` is active, no configuration is written and no
+  service is started. The rule is skipped only when the clock is proven
+  synchronised; an active provider alone is not proof and an unknown or
+  unsynchronised clock fails with the recorded cause.
+- **sudo** validation keeps the full policy. An incompatible host
+  validator (for example `visudo-rs` rejecting `log_input`/`log_output`)
+  fails with an actionable diagnosis and installs nothing; the validator
+  is never swapped and required settings are never dropped.
+- **UFW** evaluates `Status: active` and the `Default:` line per direction
+  in the C locale, tolerating an optional `routed` suffix; matches on
+  other lines, an inactive status or swapped directions fail.
+- **Test scope** — the repository's checks are hermetic (`MockSystem` and
+  synthetic manifests) plus a disposable `ubuntu:26.04` container run.
+  The container run skips the three rules marked `safe_in_container =
+  false` (firewall, ClamAV, time sync), which are covered only by the
+  isolated fixtures; none of these results is a statement about any
+  particular server, and producing this change audits or modifies no
+  host.
+
+### Plain output
+
+Every command prints tables and key/value sections with consistent
+formatting:
+
+- **Palette** — green for pass/success, red for fail/error, yellow for
+  warning/skip, cyan for headings and commands, dim grey for secondary
+  text. Severity is always a coloured label *and* a word (`high`,
+  `medium`, `low`): colour is never the only signal.
+- **Symbols** — `✔` pass/success, `✖` fail, `!` warning, `›` next step,
+  `·` separator. They fall back to ASCII (`+`, `x`, `!`, `>`, `|`) when
+  the locale is not UTF-8.
+- **Summary first** — `adarga audit` leads with the summary (`Partial
+  audit · 1 of 16 checked`, `N issues to review`, or `No rules checked`),
+  then one concise line per rule with problems (fail/error) before
+  correct rules, and a single next step that inspects the first problem.
+- **Progress** — audits and applies show a live progress line while the
+  engine runs (`Checking ssh.hardening`, `ssh.hardening (applying)`), only
+  on a TTY; piped output stays clean.
+- **Colours** — detected per terminal (truecolour, 256 colours, none) and
+  disabled entirely when `NO_COLOR` is set or stdout is not a TTY.
+- **Errors** — a short coloured sentence, a one-line cause, and a hint
+  naming the command or file to look at. `--verbose` prints the full
+  error chain.
+
+### The panel (adarga / adarga tui)
+
+A one-line header (`adarga` bold, a short breadcrumb, the real profile
+right-aligned), a 2-cell margin, and a fixed contextual key footer — no
+sidebar and no persistent tabs. Navigation is by depth: **Home** →
+**Results / Rules / Runs / System details** → **Details** → **Preview**;
+Escape steps back one level and always preserves selection, cursor and
+filters. Cyan marks the focus and the primary key, `>` + bold marks the
+selected item, red is fail/error, amber warning/skip, green pass.
+
+- **Home** — a concise system line, the primary action `Run audit`
+  (read-only, never changes anything), and the actions `Browse rules`,
+  `Run history` and `System details`. Enter from Home runs the audit
+  without confirmation; after an audit, `View results` becomes the first
+  action with the summary underneath.
+- **Results** — shown automatically when the audit finishes, no extra key.
+  Headline (`N issues to review`, `Partial audit · X of Y checked`, or
+  `No rules checked`), separate counts, and one line per rule (status,
+  severity, title). From 110 columns the focused rule's detail is shown
+  on the right behind a single vertical separator; below that width,
+  Enter opens the detail.
+- **Details** — title, id, severity and result, then `Finding` (the real
+  evidence or “not checked yet”), `Planned change` (the real action and
+  scope) and `References`, all word-wrapped with a scroll indicator.
+  `p` opens the Preview.
+- **Preview** — exact scope, known risks (requires root, container safety,
+  rollback) and the possible changes; it says plainly that it is a
+  description, not a simulation.
+- **Runs** — recorded runs with their date, result and a confirmed
+  rollback.
+
+Applying is never triggered by Enter: it always goes through a summary and
+an independent explicit confirmation whose default is to cancel (`No`), and
+Esc cancels before anything starts. The confirmation never promises a generic
+rollback: it reads the rule metadata of the real selection and visibly warns
+when a rule requires manual rollback (including mixed selections), with
+conservative wording when the metadata is unknown. The engine runs on a
+background thread; quitting during a run asks for confirmation and always
+waits for the worker. The terminal is always restored on exit, panic and
+Ctrl-C.
+
+Keys:
+
+| Key | Action |
+| --- | --- |
+| `↑` `↓` or `j` `k` | move / scroll |
+| `Enter` | select (Home) / open details (Results, Rules) / confirm |
+| `Tab` | cycle the filter (category on Rules, Issues/All on Results) |
+| `Space` | select a rule for apply |
+| `/` | filter rules by text |
+| `a` | run audit (Home) / apply the selection (confirmed) |
+| `p` | preview a rule (Details) |
+| `Esc` | back one level |
+| `q` | quit (Home) |
+| `?` | help overlay |
+
+Text renderings of the main screens are committed under
+[`docs/screens/`](docs/screens/) (regenerate with
+`ADARGA_CAPTURE_SCREENS=1 cargo test -p adarga-cli`), and the real
+pseudoterminal flow at 80x24 and 120x36 is covered by
+[`tests/pty_smoke.sh`](tests/pty_smoke.sh). For example the Results screen
+(fixture):
+
+```text
+adarga  Home / Audit
+  1 issue to review
+  1 fail · 1 skipped · 1 of 2 checked
+  filter: All (Tab)
+  > FAIL   high   OpenSSH server hardening drop-in
+    SKIP   low    Legal warning banner
+  ssh.hardening  1/2
+```
+
 ## Safety model
 
 - `audit` and `doctor` never change anything.
@@ -242,7 +488,7 @@ servers = ["ntp.ubuntu.com"]
 
 [sudo]
 iolog_dir = "/var/log/sudo-io"
-timestamps_timeout = 15
+timestamp_timeout = 15
 
 [audit]
 immutable = false               # -e 2 in audit rules; blocks later edits until reboot
@@ -304,7 +550,7 @@ content = "PermitRootLogin no\n"
 | Rule | Implements | ENS | CIS |
 |------|------------|-----|-----|
 | `updates.unattended_security` | unattended security upgrades | op.exp.4 | — |
-| `firewall.ufw` | UFW perimeter, deny incoming/allow outgoing, configurable ports | mp.com.1 | package_ufw_installed |
+| `firewall.ufw` | UFW perimeter, active with deny incoming/allow outgoing evaluated per direction, configurable ports | mp.com.1 | package_ufw_installed |
 | `ssh.hardening` | sshd drop-in (no root login, keys only, limits, forwarding off) with `ssh_access` pre-flight | op.acc.6 | sshd_disable_root_login |
 | `banner.legal` | legal banner on /etc/issue and /etc/issue.net | op.acc.2 | banner_etc_issue_cis |
 | `kernel.disable_unused_modules` | disable unused filesystem/network modules | op.exp.2 | kernel_module_cramfs_disabled |
@@ -313,10 +559,10 @@ content = "PermitRootLogin no\n"
 | `permissions.identity_files` | modes/owners of shadow, gshadow, passwd, group, sshd_config | mp.com.2 | file_permissions_etc_shadow |
 | `auditd.watch_rules` | auditd watch rules (identity, sudoers, sshd, logins, modules, cron) | op.exp.8 | audit_rules_sysadmin_actions |
 | `fail2ban.jails` | default + sshd jail, systemd backend, configurable banaction | op.mon.1 | — |
-| `clamav.daemon` | ClamAV daemon with fresh signatures (freshclam-tolerant) | op.exp.6 | — |
-| `timesync.timesyncd` | systemd-timesyncd with configured NTP servers | op.exp.8 | service_timesyncd_configured |
+| `clamav.daemon` | ClamAV daemon; freshclam is advisory and its failure warns that signature freshness was not verified | op.exp.6 | — |
+| `timesync.timesyncd` | systemd-timesyncd with configured NTP servers (skipped, with a stated reason, when a verified alternative provider is active) | op.exp.8 | service_timesyncd_configured |
 | `services.disable_unused` | disable avahi-daemon, cups, rpcbind when present | op.exp.2 | service_cups_disabled |
-| `sudo.policy` | sudo drop-in with use_pty, logging, timestamps, visudo-validated | op.acc.2 | sudo_add_use_pty |
+| `sudo.policy` | sudo drop-in with use_pty, logging, timestamp_timeout, visudo-validated (incompatible validators fail without weakening the policy) | op.acc.2 | sudo_add_use_pty |
 | `apparmor.enable` | AppArmor installed, loaded profiles in enforce/complain | mp.com.3 | all_apparmor_profiles_in_enforce_complain_mode |
 | `swap.audit` | report swap existence and encryption (informational) | mp.si.3 | — |
 
@@ -342,7 +588,11 @@ A version is produced automatically from merged pull requests:
    `SHA256SUMS`, attaches all of them to the GitHub Release (re-running for
    the same tag updates the same release, never duplicating), and pushes a
    minimal container image to `ghcr.io/atajolab/adarga-cli` tagged with both
-   the version (e.g. `0.1.1`) and `latest`.
+   the version (e.g. `0.1.1`) and `latest`. While the workflow runs, the
+   release stays a **draft** without public files; it is published only at
+   the end, after every asset (binaries, `.deb` packages, `SHA256SUMS`,
+   `install.sh`) is validated, and only the highest released version may
+   claim the `latest` container tag.
 
 A tag created by release-please with the built-in `GITHUB_TOKEN` does
 not start other workflows through `on: push` (GitHub prevents workflow

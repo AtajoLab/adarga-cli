@@ -1,0 +1,28 @@
+adarga  Home / Rules / ssh.hardening                                                  profile `base`
+  OpenSSH server hardening drop-in
+  ssh.hardening
+  severity high
+  result FAIL — issue found
+
+  Finding
+  sshd_config.d drop-in missing
+
+  Planned change
+  (static description of the rule's actions)
+  • write /etc/ssh/sshd_config.d/00-hardening.conf (mode 0600)
+
+  References
+  ENS op.acc.6 · CIS sshd_disable_root_login
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+↑↓ Scroll  p Preview  a Apply  Esc Back  ? Help
+ready

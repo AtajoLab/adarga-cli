@@ -551,7 +551,7 @@ pub fn enforce(
 ) -> Result<LocalAccess, String> {
     let Some(confirmation) = confirmation else {
         return Err(
-            "ssh.hardening requires explicit confirmation of a new key-only SSH session before writing the drop-in or reloading sshd: interactive runs guide the test, non-interactive runs must pass --ssh-access-user <account> --ssh-access-confirmed after running it from another terminal"
+            "ssh.hardening requires explicit confirmation of a new key-only SSH session before writing the drop-in or reloading sshd: run `adarga apply --only ssh.hardening` for the guided test, or pass --ssh-access-user <account> --ssh-access-confirmed after running it from another terminal"
                 .to_string(),
         );
     };
