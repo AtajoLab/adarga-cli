@@ -23,8 +23,14 @@ fi
 
 # Build once on the host (CI runners have a Rust toolchain); the container
 # only needs the binary. musl keeps the container dependency-free.
-echo "==> Building release binary (musl target if available)"
-if rustup target list --installed 2>/dev/null | grep -q x86_64-unknown-linux-musl; then
+# ADARGA_INTEGRATION_PROFILE=dev builds the dev binary instead of a release
+# binary, which cuts the largest CI cost; the default remains release so the
+# version candidate keeps its optimized integration run.
+echo "==> Building binary (profile: ${ADARGA_INTEGRATION_PROFILE:-release})"
+if [ "${ADARGA_INTEGRATION_PROFILE:-release}" = "dev" ]; then
+    cargo build
+    BINARY="target/debug/adarga"
+elif rustup target list --installed 2>/dev/null | grep -q x86_64-unknown-linux-musl; then
     cargo build --release --target x86_64-unknown-linux-musl
     BINARY="target/x86_64-unknown-linux-musl/release/adarga"
 else

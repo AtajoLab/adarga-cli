@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
 
+# Only supersede an older run of the same branch; main itself always runs to
+# completion so every push stays fully validated.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -18,14 +24,29 @@ jobs:
           rustup toolchain install "$(awk -F'"' '/^channel/{print $2}' rust-toolchain.toml)"
           rustup component add rustfmt clippy
           rustup default "$(awk -F'"' '/^channel/{print $2}' rust-toolchain.toml)"
+      - name: Cargo cache (compiler, platform, profile and dependencies)
+        uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0  # v2.8.0
+        with:
+          # Include the musl target used by the Docker integration build.
+          workspaces: .
       - name: Format
         run: cargo fmt --check
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: Tests
         run: cargo test --all-features
-      - name: Docker integration run
+      - name: Docker integration run (dev profile)
         if: runner.os == 'Linux'
+        # Ordinary PRs and pushes exercise the dev binary in the container
+        # (ADARGA_INTEGRATION_PROFILE=dev in tests/integration/run.sh), which
+        # avoids the release build that dominated past CI runtime. The musl
+        # release build stays reserved for the release candidate.
         run: tests/integration/run.sh
         env:
           ADARGA_SKIP_DOCKER: ""
+          ADARGA_INTEGRATION_PROFILE: dev
+      - name: PTY smoke test (terminal UI)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y tmux
+          tests/pty_smoke.sh ./target/debug/adarga
