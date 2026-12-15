@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0](https://github.com/AtajoLab/adarga-cli/compare/v0.4.0...v0.5.0) (2026-12-15)
+
+
+### Features
+
+* **cli:** guide and enforce the ssh.hardening access preflight ([84a194c](https://github.com/AtajoLab/adarga-cli/commit/84a194cc9054d2314ad47dba6405c74c1aafc973))
+* **ssh:** prevent SSH lockout with ssh_access preflight for ssh.hardening ([96deabb](https://github.com/AtajoLab/adarga-cli/commit/96deabb410b26c7a8b406369d155e51a09c135fc))
+* **ssh:** require ssh_access preflight before ssh.hardening actions ([d16b4c6](https://github.com/AtajoLab/adarga-cli/commit/d16b4c646c370efa22d3ed5db3e11f55121ae013))
+
+
+### Bug Fixes
+
+* **ssh:** guide key enrollment instead of a privileged installer ([6f2cbb9](https://github.com/AtajoLab/adarga-cli/commit/6f2cbb97caa8cdda5290929ba9bb792207795f2e))
+
 ## [0.4.0](https://github.com/AtajoLab/adarga-cli/compare/v0.3.0...v0.4.0) (2026-12-15)
 
 
