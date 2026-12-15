@@ -108,6 +108,88 @@ adarga rollback --run <run-id>   # undo a run's file changes
    (repeatable) or `--yes`. `--dry-run` skips the selection entirely and
    prints the plan.
 
+### SSH access safety pre-flight (`ssh.hardening`)
+
+`ssh.hardening` disables root login and password authentication. On a real
+incident, running it without a verified non-root key locked the operator out
+of the server as soon as the original session closed. Because of that, the
+rule carries `preflight = "ssh_access"`: before the drop-in is written or
+sshd is reloaded, adarga proves that a non-root account with sudo can still
+log in with a public key.
+
+Interactive `apply` guides the flow:
+
+1. **Choose the account.** Only non-root accounts with sudo and a login shell
+   are offered; `root` is never offered.
+2. **Have a public key for that account.** You can reuse an existing key from
+   that account's `authorized_keys`, paste an existing public key, or generate
+   a dedicated Ed25519 key on the **client** machine (the private key never
+   moves to the server). Adarga shows the client commands:
+
+   ```sh
+   ssh-keygen -t ed25519 -a 64 -C "adarga ssh <account>@<server>" -f ~/.ssh/id_ed25519_adarga
+   cat ~/.ssh/id_ed25519_adarga.pub
+   ```
+
+   Only the public key is installed, and only for the selected account, at
+   the effective `AuthorizedKeysFile` inside that account's home (directory
+   `0700`, file `0600`, owned by the account, identical keys deduplicated).
+   Private keys, multi-line input, option prefixes and paths outside the
+   account home are rejected.
+3. **If the key is not ready**, you can skip `ssh.hardening` (the remaining
+   rules still apply) or cancel the whole run. Nothing has been written yet.
+4. **Local requirements are checked**: account exists, non-root, login shell,
+   sudo (`sudo`/`wheel`/`admin` group, sudoers rule or
+   `/etc/sudoers.d/<account>`), a usable public key, effective OpenSSH
+   (`sshd -T`) reporting `PubkeyAuthentication yes`, and `AllowUsers` — both
+   the rule parameter `[ssh] allow_users` and the effective `sshd -T` value —
+   not excluding the account. Missing requirements fail closed.
+5. **Verify from another terminal.** Adarga prints a command that forces a
+   NEW, key-only, non-multiplexed SSH session and checks sudo, and asks you to
+   confirm it:
+
+   ```sh
+   ssh -o PubkeyAuthentication=yes -o PreferredAuthentications=publickey \
+       -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no \
+       -o IdentitiesOnly=yes -o ControlMaster=no -o ControlPath=none \
+       -o ControlPersist=no -i ~/.ssh/id_ed25519_adarga \
+       <account>@<server> 'sudo id -u'
+   ```
+
+   Expected output: `0`. **Human confirmation is not real verification:**
+   adarga cannot open that remote session itself, so it only records your
+   answer. The real verification is you running the command from another
+   terminal while the original session stays open; if you cannot confirm it,
+   the rule is not applied.
+
+Non-interactive routes (`--yes`, `--only ssh.hardening`, `--non-interactive`,
+no TTY) never prompt and never bypass the guard. They require both flags
+below, and the same local requirements are checked:
+
+```sh
+adarga apply --yes --ssh-access-user operator --ssh-access-confirmed
+```
+
+Without `--ssh-access-user <account>` and `--ssh-access-confirmed` (human
+confirmation of the test above), or when any local requirement is missing,
+`ssh.hardening` fails safely: the drop-in is not written, sshd is not
+reloaded, and the run exits with code 1. `audit` and `apply --dry-run` stay
+read-only and never prompt or block.
+
+**After the reload, before closing the original session:** run the same
+verification command again from another terminal. Only close the original
+session once the new key-only login plus sudo succeeds against the reloaded
+sshd. If it fails, do not close the original session: recover from the
+provider console with `sudo adarga rollback --run <run-id>` (restores the
+previous drop-in, or removes it, and reloads sshd), or manually delete
+`/etc/ssh/sshd_config.d/00-hardening.conf` and run `systemctl reload ssh`.
+
+Limitations: the remote login test is a human confirmation, not a
+verification performed by adarga; automatic key import requires the
+effective `AuthorizedKeysFile` to resolve inside the account home; and
+`ssh.hardening` remains skipped inside containers (`safe_in_container =
+false`).
+
 ## Safety model
 
 - `audit` and `doctor` never change anything.
@@ -117,6 +199,9 @@ adarga rollback --run <run-id>   # undo a run's file changes
 - sudoers candidates are validated with `visudo -cf` on a temporary file
   before installation; sshd changes are validated with `sshd -t` after
   installation and restored from the journal backup when validation fails.
+- `ssh.hardening` requires the `ssh_access` pre-flight on every mutating
+  route before writing its drop-in or reloading sshd (see the SSH access
+  safety pre-flight section above).
 - `rollback` replays a run journal in reverse: restores files, removes files
   it created, and reverts service enable/disable state. Rules whose
   remediation cannot be undone (package installs, firewall state) are marked
@@ -220,7 +305,7 @@ content = "PermitRootLogin no\n"
 |------|------------|-----|-----|
 | `updates.unattended_security` | unattended security upgrades | op.exp.4 | — |
 | `firewall.ufw` | UFW perimeter, deny incoming/allow outgoing, configurable ports | mp.com.1 | package_ufw_installed |
-| `ssh.hardening` | sshd drop-in (no root login, keys only, limits, forwarding off) | op.acc.6 | sshd_disable_root_login |
+| `ssh.hardening` | sshd drop-in (no root login, keys only, limits, forwarding off) with `ssh_access` pre-flight | op.acc.6 | sshd_disable_root_login |
 | `banner.legal` | legal banner on /etc/issue and /etc/issue.net | op.acc.2 | banner_etc_issue_cis |
 | `kernel.disable_unused_modules` | disable unused filesystem/network modules | op.exp.2 | kernel_module_cramfs_disabled |
 | `sysctl.hardening` | kernel runtime hardening (redirects, rp_filter, ASLR, ptrace…) | op.exp.2 | sysctl_net_ipv4_ip_forward |

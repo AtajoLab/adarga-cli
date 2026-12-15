@@ -27,6 +27,7 @@ safe_in_container = true        # default true; false skips the rule inside cont
 rollback_supported = true       # default true; false marks package/service effects
 rollback = "What rollback restores."          # optional free text
 platform = "Ubuntu 22.04 / 24.04 / 26.04"     # optional free text
+preflight = "ssh_access"        # optional; reserved for ssh.hardening (see below)
 
 [refs]
 ens = "op.exp.8"                # ENS RD 311/2022 Anexo II code, or ""
@@ -109,6 +110,36 @@ Guard expressions are minijinja templates that must render to `true`/`false`.
 - `mode = "after"`: the file is installed, the command runs against the live
   system, and the journal backup is restored on failure. Use for sshd:
   `validate = { command = ["sshd", "-t"], mode = "after" }`.
+
+## Pre-flight safety flow
+
+`preflight = "ssh_access"` is an optional rule field reserved for
+`ssh.hardening` (validation rejects it on any other rule id). It guards the
+rule against locking the operator out of the host:
+
+- It runs **before** the rule's mutating actions and only on mutating
+  routes (`apply` without `--dry-run`); `audit` and `apply --dry-run` stay
+  read-only and never invoke it.
+- It fails closed. On every mutating route, including non-interactive runs
+  (`--yes`, `--only`, `--non-interactive`, no TTY), the rule is not applied
+  — no drop-in written, no sshd reload — unless the operator selected a
+  non-root account with sudo, that account has a usable public key, the
+  effective OpenSSH configuration (`sshd -T`) allows public key
+  authentication and does not exclude the account via `AllowUsers` (also
+  checked against `[ssh] allow_users`), and the operator explicitly
+  confirmed a new key-only, non-multiplexed SSH session plus sudo from
+  another terminal.
+- Interactive `apply` guides the flow (account selection, reusing/importing
+  or generating an Ed25519 key on the client, installing the public key only
+  for the selected account, printing the verification command) and lets the
+  operator skip the rule or cancel the run when the key is not ready.
+- Non-interactive runs pass `--ssh-access-user <account>` and
+  `--ssh-access-confirmed`; the confirmation is a human statement, because
+  adarga cannot verify a remote login itself.
+- After the reload, repeat the verification from another terminal before
+  closing the original session; recovery on failure is `adarga rollback
+  --run <run-id>` from the provider console (or removing the drop-in and
+  reloading sshd by hand).
 
 ## Templates
 

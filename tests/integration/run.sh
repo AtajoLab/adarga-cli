@@ -35,6 +35,7 @@ fi
 echo "==> Running adarga inside ubuntu:24.04"
 docker run --rm -i \
     -v "$PWD/$BINARY:/usr/local/bin/adarga:ro" \
+    -v "$PWD/crates/adarga-cli:/opt/adarga-src:ro" \
     ubuntu:24.04 bash -s <<'EOF'
 set -euo pipefail
 
@@ -71,6 +72,53 @@ grep -q "\[PLAN\] sudo.policy" /tmp/plan.txt
 
 echo "--- rules list"
 adarga rules list | tail -3
+
+echo "--- ssh pre-flight: non-interactive apply fails safe without confirmation"
+# Copy the embedded rules/profiles so the container stays isolated, and
+# only lift safe_in_container so the mutating route reaches the pre-flight
+# guard inside the container (the embedded rule keeps it skipped).
+mkdir -p /tmp/adarga-rules/profiles
+cp /opt/adarga-src/rules/*.toml /tmp/adarga-rules/
+cp /opt/adarga-src/profiles/*.toml /tmp/adarga-rules/profiles/
+sed -i 's/^safe_in_container = false$/safe_in_container = true/' /tmp/adarga-rules/ssh.hardening.toml
+grep -q '^preflight = "ssh_access"$' /tmp/adarga-rules/ssh.hardening.toml
+
+set +e
+adarga --state-root /tmp/adarga-state apply --rules-dir /tmp/adarga-rules \
+    --only ssh.hardening --yes --non-interactive > /tmp/ssh-guard.txt 2>&1
+GUARD_CODE=$?
+set -e
+if [[ "$GUARD_CODE" != "1" ]]; then
+    echo "FAIL: expected apply exit code 1 without ssh verification, got $GUARD_CODE"
+    cat /tmp/ssh-guard.txt
+    exit 1
+fi
+if [[ -e /etc/ssh/sshd_config.d/00-hardening.conf ]]; then
+    echo "FAIL: ssh drop-in was written without verification confirmation"
+    exit 1
+fi
+grep -q 'explicit confirmation' /tmp/ssh-guard.txt
+
+set +e
+adarga --state-root /tmp/adarga-state apply --rules-dir /tmp/adarga-rules \
+    --only ssh.hardening --yes --non-interactive \
+    --ssh-access-user operator --ssh-access-confirmed > /tmp/ssh-guard-account.txt 2>&1
+GUARD_ACCOUNT_CODE=$?
+set -e
+if [[ "$GUARD_ACCOUNT_CODE" != "1" ]]; then
+    echo "FAIL: expected apply exit code 1 with a missing operator account, got $GUARD_ACCOUNT_CODE"
+    cat /tmp/ssh-guard-account.txt
+    exit 1
+fi
+if [[ -e /etc/ssh/sshd_config.d/00-hardening.conf ]]; then
+    echo "FAIL: ssh drop-in was written despite missing local requirements"
+    exit 1
+fi
+if command -v sshd >/dev/null 2>&1 && systemctl is-active --quiet ssh 2>/dev/null; then
+    echo "FAIL: ssh was reloaded despite the failed pre-flight"
+    exit 1
+fi
+echo "OK: ssh pre-flight failed safe (no drop-in, no reload)"
 
 echo "INTEGRATION OK"
 EOF
