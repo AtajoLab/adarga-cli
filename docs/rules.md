@@ -73,6 +73,7 @@ all = ["PermitRootLogin no"]
 | `package_installed` | `name` | `dpkg-query` reports install ok installed |
 | `service_active` | `name` | `systemctl is-active` is 0 |
 | `service_enabled` | `name` | `systemctl is-enabled` is 0 |
+| `ufw_status` | `incoming`, `outgoing` | `ufw status verbose` reports `Status: active` and the `Default:` line carries each direction with the expected value (an optional `routed` entry is accepted; matches elsewhere, inactive or unknown output and swapped directions fail) |
 | `swap_report` | — | always (informational swap/encryption report) |
 
 `expect` for `command` checks:
@@ -88,7 +89,7 @@ all = ["PermitRootLogin no"]
 |------|--------|-------|
 | `install_packages` | `names`, `optional?` | `apt-get install -y`; `optional = true` tolerates failure with a warning |
 | `write_file` | `path`, `content`, `mode`, `owner?`, `group?`, `validate?` | journal backup first; no-op when file already matches; optional validation |
-| `command` | `argv`, `failure?` | `failure = "warn"` keeps noisy commands (freshclam) from failing the rule |
+| `command` | `argv`, `failure?`, `warning?`, `unless_service_active?`, `skipped_warning?` | `failure = "warn"` keeps noisy commands (freshclam) from failing the rule; `warning` prefixes that warning with what was not verified; `unless_service_active` skips the command and records `skipped_warning` when the named systemd service is active (never starting or stopping it) |
 | `enable_service` | `name` | `systemctl enable --now` |
 | `restart_service` | `name` | |
 | `reload_service` | `name` | prefer reload over restart for sshd |
@@ -109,6 +110,35 @@ Guard expressions are minijinja templates that must render to `true`/`false`.
 - `mode = "after"`: the file is installed, the command runs against the live
   system, and the journal backup is restored on failure. Use for sshd:
   `validate = { command = ["sshd", "-t"], mode = "after" }`.
+
+Validator output is bounded and sanitized in the failure message. When a
+`before` validator rejects the candidate because the host implementation is
+incompatible (for example visudo-rs reporting `unknown setting` for
+`log_input`/`log_output`), the engine reports an actionable
+`validation incompatible` diagnosis naming the rejected settings, keeps the
+full policy unchanged, installs nothing and never substitutes a different
+validator.
+
+### Provider guard (`[guard]`)
+
+A rule may declare a provider guard so it never displaces another
+implementation of the same function:
+
+```toml
+[guard]
+provider_services = ["chrony", "ntp", "ntpsec", "openntpd"]
+synchronized_argv = ["timedatectl", "show", "-p", "NTPSynchronized", "--value"]
+synchronized_value = "yes"
+skip_message = "alternative NTP provider `{provider}` is active and the clock is synchronised; no configuration was changed"
+conflict_message = "alternative NTP provider `{provider}` is active but clock synchronisation could not be verified; nothing was applied"
+```
+
+The engine probes `provider_services` read-only. When one is active it never
+writes configuration or starts/stops services: if `synchronized_argv`
+confirms `synchronized_value` the rule is **skipped** with `skip_message`
+(never reported as a pass of the specific policy); otherwise it **fails**
+with `conflict_message` and the sanitized cause from the probe. A detected
+provider alone is never treated as verified synchronisation.
 
 ## Templates
 

@@ -1,7 +1,7 @@
 schema = 1
 id = "clamav.daemon"
-title = "Antimalware (ClamAV daemon with fresh signatures)"
-description = "Installs ClamAV and its daemon, updates the signature database with freshclam and enables the daemon. freshclam reporting an already-current database is expected and does not fail the rule (the command is advisory)."
+title = "Antimalware (ClamAV daemon)"
+description = "Installs ClamAV and its daemon, attempts a signature update with freshclam and enables the daemon. Package and service state are what the rule verifies; freshclam is advisory: a failure records an explicit warning that signature freshness was NOT verified (it does not by itself show the database is stale, missing or blocked), and freshclam is skipped when the clamav-freshclam updater service is already active so a second instance is never launched."
 severity = "medium"
 requires_root = true
 safe_in_container = false
@@ -33,6 +33,9 @@ names = ["clamav", "clamav-daemon"]
 type = "command"
 argv = ["freshclam"]
 failure = "warn"
+unless_service_active = "clamav-freshclam"
+warning = "freshclam reported an error; ClamAV signature freshness was NOT verified by this run (this warning does not show whether signatures are up to date or stale)"
+skipped_warning = "freshclam was not run because the clamav-freshclam updater service is active; ClamAV signature freshness was NOT verified by this run"
 
 [[apply.actions]]
 type = "enable_service"

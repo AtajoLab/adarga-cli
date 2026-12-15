@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use adarga_core::{
-    latest_run_dir, load_config_table, render_run, rollback, run_dir, selected_rule_ids, Profile,
-    ResolvedProfile, Rule, RuleStatus,
+    latest_run_dir, load_config_table, render_run_with, rollback, run_dir, selected_rule_ids,
+    Profile, ResolvedProfile, Rule, RuleStatus, TextReportOptions,
 };
 use anyhow::{anyhow, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand};
@@ -137,14 +137,36 @@ enum Commands {
         run: Option<String>,
     },
     /// Render the report of a run (evidence for audits).
+    ///
+    /// The report only reads the stored run manifest under
+    /// <state-root>/runs/<id>/; it never runs commands or inspects the
+    /// host.
+    ///
+    /// Formats: text (compact human report that fits 80 columns, no
+    /// colour), json (machine-readable evidence, unchanged shape) and
+    /// html (self-contained report separating initial state, changes,
+    /// final verification and warnings, each with its phase label).
+    ///
+    /// When neither --format nor --out is given, an interactive terminal
+    /// gets the text report and redirected output or a pipe keeps the
+    /// historical html default. With --out and no --format the format is
+    /// inferred from the file extension (.html, .txt/.text, .json); any
+    /// other extension keeps the html default. Text output honours
+    /// NO_COLOR and carries standard references and detailed diagnostics
+    /// only with --verbose (the html report always includes them). No
+    /// PDF output is produced.
     Report {
         /// Run id to report (defaults to the latest run).
         #[arg(long)]
         run: Option<String>,
-        /// Output format: html or json.
-        #[arg(long, default_value = "html")]
-        format: String,
-        /// Write the report to this path instead of stdout.
+        /// Output format: text, json or html. Default: text on an
+        /// interactive terminal, html when redirected or piped, and
+        /// inferred from the --out extension when --format is omitted.
+        #[arg(long)]
+        format: Option<String>,
+        /// Write the report to this path instead of stdout. Without
+        /// --format, .html/.txt/.json select the format; other
+        /// extensions keep the html default.
         #[arg(long)]
         out: Option<PathBuf>,
     },
@@ -531,6 +553,38 @@ fn resolve_run_dir(state_root: &str, requested: Option<&str>) -> Result<String> 
     }
 }
 
+/// Decide the report format: an explicit `--format` always wins;
+/// otherwise `--out` infers .html/.txt/.json by extension (anything else
+/// keeps the historical html default); otherwise an interactive terminal
+/// gets the human text report while redirects and pipes keep the
+/// historical html default.
+fn resolve_report_format(
+    explicit: Option<&str>,
+    out: Option<&Path>,
+    stdout_is_tty: bool,
+) -> String {
+    if let Some(format) = explicit {
+        return format.to_string();
+    }
+    if let Some(path) = out {
+        let extension = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.to_ascii_lowercase());
+        return match extension.as_deref() {
+            Some("html") | Some("htm") => "html".to_string(),
+            Some("txt") | Some("text") => "text".to_string(),
+            Some("json") => "json".to_string(),
+            _ => "html".to_string(),
+        };
+    }
+    if stdout_is_tty {
+        "text".to_string()
+    } else {
+        "html".to_string()
+    }
+}
+
 fn main() {
     // Reset SIGPIPE to its default disposition so pipes like
     // `adarga report | head` terminate quietly instead of panicking on a
@@ -592,9 +646,10 @@ fn error_hint(error: &anyhow::Error) -> Option<String> {
     if message.starts_with("unknown rule") {
         return Some("list every rule with `adarga rules list`".to_string());
     }
-    if message.starts_with("unknown format") {
+    if message.starts_with("unknown format") || message.starts_with("unknown report format") {
         return Some(
-            "supported formats: text, json (audit/doctor/verify), html, json (report)".to_string(),
+            "supported formats: text, json (audit/doctor/verify), text, json, html (report)"
+                .to_string(),
         );
     }
     if message.starts_with("unknown profile") {
@@ -883,13 +938,23 @@ fn run(cli: &Cli) -> Result<i32> {
             let dir = resolve_run_dir(&cli.state_root, run.as_deref())?;
             let record = adarga_core::load_manifest(&system, &dir)
                 .map_err(|e| anyhow!("loading run manifest: {e}"))?;
-            let rendered = render_run(&record, format).map_err(|e| anyhow!("{e}"))?;
+            let stdout_is_tty = std::io::stdout().is_terminal();
+            let resolved = resolve_report_format(format.as_deref(), out.as_deref(), stdout_is_tty);
+            let rendered = render_run_with(
+                &record,
+                &resolved,
+                TextReportOptions {
+                    verbose: cli.verbose,
+                },
+            )
+            .map_err(|e| anyhow!("{e}"))?;
             match out {
                 Some(path) => {
                     std::fs::write(path, rendered)
                         .with_context(|| format!("writing report to {}", path.display()))?;
                     println!("Report written to {}", path.display());
                 }
+                None if resolved == "text" => print!("{rendered}"),
                 None => println!("{rendered}"),
             }
             Ok(EXIT_OK)
@@ -1447,6 +1512,116 @@ type = "swap_report"
         // no ANSI or cursor control sequences at all.
         assert!(!clear_progress_line(false));
         assert!(clear_progress_line(true));
+    }
+
+    #[test]
+    fn report_format_resolution_honours_explicit_tty_pipe_and_out_extension() {
+        // Interactive terminal, no --format, no --out: compact human text.
+        assert_eq!(resolve_report_format(None, None, true), "text");
+        // Redirect or pipe: historical html default is kept.
+        assert_eq!(resolve_report_format(None, None, false), "html");
+        // Explicit --format always wins, whatever the TTY or extension.
+        assert_eq!(resolve_report_format(Some("json"), None, true), "json");
+        assert_eq!(
+            resolve_report_format(Some("text"), Some(Path::new("/tmp/r.html")), false),
+            "text"
+        );
+        // --out without --format infers from .html/.txt/.json.
+        assert_eq!(
+            resolve_report_format(None, Some(Path::new("/tmp/r.html")), true),
+            "html"
+        );
+        assert_eq!(
+            resolve_report_format(None, Some(Path::new("/tmp/r.txt")), false),
+            "text"
+        );
+        assert_eq!(
+            resolve_report_format(None, Some(Path::new("/tmp/r.text")), false),
+            "text"
+        );
+        assert_eq!(
+            resolve_report_format(None, Some(Path::new("/tmp/r.JSON")), true),
+            "json"
+        );
+        // Any other extension keeps the previous html default.
+        assert_eq!(
+            resolve_report_format(None, Some(Path::new("/tmp/r.out")), true),
+            "html"
+        );
+        assert_eq!(
+            resolve_report_format(None, Some(Path::new("/tmp/noext")), true),
+            "html"
+        );
+    }
+
+    #[test]
+    fn report_help_explains_formats_out_and_verbose() {
+        let mut command = Cli::command();
+        let report = command
+            .find_subcommand_mut("report")
+            .expect("report subcommand");
+        let long = report.render_long_help().to_string();
+        for expected in [
+            "text",
+            "json",
+            "html",
+            "--format",
+            "--out",
+            ".txt",
+            ".json",
+            "--verbose",
+            "NO_COLOR",
+            "PDF",
+            "80 columns",
+        ] {
+            assert!(
+                long.contains(expected),
+                "report help missing `{expected}`:\n{long}"
+            );
+        }
+    }
+
+    /// The classic sudo validator must accept the full embedded policy
+    /// content. Uses the real binary only when it exists on this host; the
+    /// engine unit tests cover the engine paths hermetically.
+    #[test]
+    fn embedded_sudo_policy_is_accepted_by_classic_visudo_when_available() {
+        let classic = Path::new("/usr/sbin/visudo.ws");
+        if !classic.exists() {
+            return;
+        }
+        let rules = load_embedded_rules().unwrap();
+        let rule = rules
+            .iter()
+            .find(|r| r.id == "sudo.policy")
+            .expect("sudo.policy embedded");
+        let params = adarga_core::resolve_params(&rule.params, None, &sample_config());
+        let apply = rule.apply.as_ref().unwrap();
+        let content = apply
+            .actions
+            .iter()
+            .find_map(|action| match action {
+                adarga_core::Action::WriteFile { content, .. } => {
+                    Some(adarga_core::render(content, &params).unwrap())
+                }
+                _ => None,
+            })
+            .expect("sudo.policy writes a file");
+        let dir =
+            std::env::temp_dir().join(format!("adarga-visudo-classic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let candidate = dir.join("10-hardening");
+        std::fs::write(&candidate, &content).unwrap();
+        let output = std::process::Command::new(classic)
+            .args(["-cf", candidate.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            output.status.success(),
+            "classic visudo rejected the full policy: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
