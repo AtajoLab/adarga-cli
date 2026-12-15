@@ -283,6 +283,130 @@ fn safe_next_step(rule: &RuleRecord) -> String {
     }
 }
 
+/// Drop the raw tail of an engine message (`Next:` and `Validator output`)
+/// so the default text report never repeats a second next step or dumps
+/// temporary validator paths and configuration fragments. The full
+/// message stays in the record, `--verbose`, HTML and JSON.
+fn strip_raw_diagnostics(message: &str) -> String {
+    let mut text = message;
+    for marker in [" Next:", " Validator output:", "Validator output:"] {
+        if let Some(index) = text.find(marker) {
+            text = &text[..index];
+        }
+    }
+    text.trim().to_string()
+}
+
+/// Condense a `validation incompatible` diagnosis into the short human
+/// cause: validator implementation and rejected settings when recorded,
+/// plus the not-installed note only when the evidence states it.
+fn human_validation_cause(message: &str) -> Option<String> {
+    if !message
+        .to_ascii_lowercase()
+        .contains("validation incompatible")
+    {
+        return None;
+    }
+    let validator = message.split_once("host ").and_then(|(_, rest)| {
+        let end = rest
+            .find("rejects required settings")
+            .or_else(|| rest.find("reject"))?;
+        let value = rest[..end].trim();
+        if value.is_empty() {
+            None
+        } else {
+            Some(value.to_string())
+        }
+    });
+    let settings = message
+        .find("rejects required settings:")
+        .map(|index| &message[index + "rejects required settings:".len()..])
+        .map(|rest| {
+            let end = rest.find('.').unwrap_or(rest.len());
+            rest[..end].trim().to_string()
+        })
+        .filter(|value| !value.is_empty());
+    let mut cause = match validator {
+        Some(validator) => {
+            let mut cause =
+                format!("validation incompatible: the host {validator} rejects required settings");
+            if let Some(settings) = settings {
+                cause.push_str(": ");
+                cause.push_str(&bounded(&settings, 160));
+            }
+            cause
+        }
+        None => strip_raw_diagnostics(message)
+            .trim_end_matches('.')
+            .trim()
+            .to_string(),
+    };
+    if message.to_ascii_lowercase().contains("not installed")
+        && !cause.to_ascii_lowercase().contains("not installed")
+    {
+        cause.push_str("; the file was NOT installed");
+    }
+    Some(cause)
+}
+
+/// Condense a `validation failed` diagnosis: keep the exit code and the
+/// first diagnostic sentence, dropping temporary candidate paths, caret
+/// lines and sudoers `Defaults ...` fragments.
+fn human_validation_failed(message: &str) -> String {
+    let cleaned = strip_raw_diagnostics(message);
+    let without_defaults = match cleaned.find(" Defaults ") {
+        Some(index) => &cleaned[..index],
+        None => &cleaned,
+    };
+    let tokens: Vec<&str> = without_defaults
+        .split_whitespace()
+        .filter(|token| !token.contains("/validate/"))
+        .collect();
+    bounded(&tokens.join(" "), 200)
+}
+
+/// Short human cause used by the default text report. Raw diagnostics,
+/// temporary paths and exit codes for validator incompatibility stay in
+/// `--verbose` and HTML/JSON evidence.
+fn human_cause(rule: &RuleRecord) -> String {
+    let message = sanitize_text(&rule.message);
+    if message.is_empty() {
+        return String::new();
+    }
+    if let Some(cause) = human_validation_cause(&message) {
+        return cause;
+    }
+    if message
+        .to_ascii_lowercase()
+        .starts_with("validation failed")
+    {
+        return human_validation_failed(&message);
+    }
+    if rule.status == RuleStatus::Failed && message.contains("ufw policy:") {
+        if let Some(detail) = rule
+            .post_checks
+            .iter()
+            .chain(rule.checks.iter())
+            .find(|check| !check.passed && !check.detail.trim().is_empty())
+            .map(|check| sanitize_text(&check.detail))
+        {
+            return format!("ufw policy check failed: {detail}");
+        }
+        // Never echo the check summary that names `active` when the
+        // firewall is not active. Without stored check detail, extract the
+        // failure detail in parentheses when present.
+        if let Some(index) = message.find(" (") {
+            let detail = &message[index + 2..];
+            let detail = detail.strip_suffix(')').unwrap_or(detail).trim();
+            if !detail.is_empty() {
+                return format!("ufw policy check failed: {detail}");
+            }
+        }
+        return message.replace("ufw policy: active, ", "ufw policy: ");
+    }
+    strip_raw_diagnostics(&message)
+}
+
 /// Render a run record as compact human plain text (80 columns, no ANSI).
 pub fn render_text(record: &RunRecord) -> String {
     render_text_with(record, TextReportOptions::default())
@@ -307,13 +431,7 @@ pub fn render_text_with(record: &RunRecord, options: TextReportOptions) -> Strin
     out.push_str("adarga run report\n");
     push_wrapped(&mut out, "  Run:      ", &sanitize_text(&record.run_id));
     push_wrapped(&mut out, "  Profile:  ", &sanitize_text(&record.profile));
-    let started = readable_date(&record.started_at);
-    let started_line = if started == sanitize_text(&record.started_at) {
-        started
-    } else {
-        format!("{started} ({})", sanitize_text(&record.started_at))
-    };
-    push_wrapped(&mut out, "  Started:  ", &started_line);
+    push_wrapped(&mut out, "  Started:  ", &readable_date(&record.started_at));
     if !record.finished_at.is_empty() {
         push_wrapped(
             &mut out,
@@ -382,23 +500,21 @@ pub fn render_text_with(record: &RunRecord, options: TextReportOptions) -> Strin
             let title = sanitize_text(&rule.title);
             let prefix = format!("[{}] {}  {} — ", status_label(rule.status), severity, id);
             push_wrapped(&mut out, &prefix, &title);
-            if rule.status == RuleStatus::Fixed
-                && rule.warnings.iter().any(|w| !w.trim().is_empty())
-            {
-                push_wrapped(
-                    &mut out,
-                    "  note:    ",
-                    "fixed with warnings; the rule's own checks passed and the warnings below were recorded",
-                );
-            }
-            let message = sanitize_text(&rule.message);
-            if !message.is_empty() {
-                let label = match rule.status {
-                    RuleStatus::Failed | RuleStatus::Error => "  cause:   ",
-                    RuleStatus::Skipped => "  reason:  ",
-                    _ => "  detail:  ",
+            let fixed_with_warnings = rule.status == RuleStatus::Fixed
+                && rule.warnings.iter().any(|w| !w.trim().is_empty());
+            if !fixed_with_warnings {
+                let message = match rule.status {
+                    RuleStatus::Failed | RuleStatus::Error => human_cause(rule),
+                    _ => strip_raw_diagnostics(&sanitize_text(&rule.message)),
                 };
-                push_wrapped(&mut out, label, &message);
+                if !message.is_empty() {
+                    let label = match rule.status {
+                        RuleStatus::Failed | RuleStatus::Error => "  cause:   ",
+                        RuleStatus::Skipped => "  reason:  ",
+                        _ => "  detail:  ",
+                    };
+                    push_wrapped(&mut out, label, &message);
+                }
             }
             for warning in &rule.warnings {
                 let warning = sanitize_text(warning);
@@ -416,6 +532,19 @@ pub fn render_text_with(record: &RunRecord, options: TextReportOptions) -> Strin
 
     if options.verbose {
         out.push_str("Rule details (--verbose)\n");
+        push_wrapped(
+            &mut out,
+            "  timestamps: ",
+            &format!(
+                "started {}; finished {}",
+                sanitize_text(&record.started_at),
+                if record.finished_at.is_empty() {
+                    "(not recorded)".to_string()
+                } else {
+                    sanitize_text(&record.finished_at)
+                }
+            ),
+        );
         for rule in &record.rules {
             let severity = sanitize_text(&rule.severity);
             let id = sanitize_text(&rule.id);
@@ -954,6 +1083,69 @@ mod tests {
         assert!(!text.contains("ENS op.exp.8"));
         assert!(!text.contains("file contains: /etc/issue"));
         assert!(!text.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn text_report_condenses_validator_and_ufw_evidence_in_normal_view() {
+        let mut record = sample();
+        let mut sudo = rule(
+            "sudo.policy",
+            "high",
+            RuleStatus::Failed,
+            "sudo policy hardening",
+        );
+        sudo.message = "validation incompatible (exit 1): the host `visudo` validator (visudo-rs) rejects required settings: iolog_dir, log_input, log_output. The full policy was kept and the file was NOT installed. Next: reconcile the host `visudo` validator with the required sudoers Defaults, then re-run. Validator output: /tmp/adarga-state/runs/ID/validate/1.tmp:5:10: syntax error: unknown setting: 'log_input' Defaults log_input ^~~~~~~~~".to_string();
+        let mut syntax = rule("ssh.hardening", "high", RuleStatus::Failed, "SSH hardening");
+        syntax.message = "validation failed (exit 1): /tmp/adarga-state/runs/ID/validate/2.tmp:4:9: syntax error: unmatched ')' Defaults use_pty".to_string();
+        let mut ufw = rule(
+            "firewall.ufw",
+            "high",
+            RuleStatus::Failed,
+            "Perimeter firewall (UFW)",
+        );
+        ufw.message = "verification failed: ufw policy: active, deny incoming, allow outgoing (firewall is inactive (Status: inactive))".to_string();
+        record.rules = vec![sudo, syntax, ufw];
+
+        let text = render_text(&record);
+        let flat = flat(&text);
+        assert!(flat.contains("validation incompatible: the host `visudo` validator (visudo-rs) rejects required settings: iolog_dir, log_input, log_output; the file was NOT installed"), "{text}");
+        assert!(
+            flat.contains("validation failed (exit 1): syntax error: unmatched ')'"),
+            "{text}"
+        );
+        assert!(
+            flat.contains("ufw policy check failed: firewall is inactive (Status: inactive)"),
+            "{text}"
+        );
+        for hidden in [
+            "Validator output",
+            "/validate/",
+            "Defaults log_input",
+            "Defaults use_pty",
+            "Next:",
+            "ufw policy: active",
+        ] {
+            assert!(
+                !text.contains(hidden),
+                "normal text leaked `{hidden}`: {text}"
+            );
+        }
+        for line in text.lines() {
+            assert!(line.chars().count() <= TEXT_WIDTH, "line too long: {line}");
+        }
+
+        let verbose = render_text_with(&record, TextReportOptions { verbose: true });
+        assert!(verbose.contains("Validator output"));
+        assert!(verbose.contains("/validate/1.tmp"));
+        assert!(verbose.contains("Defaults log_input"));
+        assert!(verbose.contains("started 2026-02-14T10:15:00Z"));
+
+        // The stored record and JSON keep the original raw evidence.
+        let json = render_json(&record).unwrap();
+        assert!(json.contains("Validator output: /tmp/adarga-state/runs/ID/validate/1.tmp"));
+        assert!(render_html(&record)
+            .unwrap()
+            .contains("Validator output: /tmp/adarga-state/runs/ID/validate/1.tmp"));
     }
 
     #[test]

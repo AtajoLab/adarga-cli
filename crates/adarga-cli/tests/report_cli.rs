@@ -59,7 +59,7 @@ const MANIFEST: &str = r#"{
       "title": "sudo policy hardening",
       "severity": "high",
       "status": "failed",
-      "message": "validation incompatible (exit 1): the host `visudo` validator (visudo-rs) rejects required settings: log_input, log_output. The full policy was kept and the file was NOT installed. Next: reconcile the host `visudo` validator with the required sudoers Defaults, then re-run."
+      "message": "validation incompatible (exit 1): the host `visudo` validator (visudo-rs) rejects required settings: iolog_dir, log_input, log_output. The full policy was kept and the file was NOT installed. Next: reconcile the host `visudo` validator with the required sudoers Defaults, then re-run. Validator output: /tmp/adarga-state/runs/20261214235743Z-p1786-1/validate/1.tmp:5:10: syntax error: unknown setting: 'log_input' Defaults log_input ^~~~~~~~~ /tmp/adarga-state/runs/20261214235743Z-p1786-1/validate/1.tmp:6:10: syntax error: unknown setting: 'log_output' Defaults log_output ^~~~~~~~~~"
     },
     {
       "id": "clamav.daemon",
@@ -160,6 +160,9 @@ fn piped_report_keeps_html_default_with_labelled_phases() {
     // of inferring success.
     assert!(stdout.contains("No audit evidence recorded."));
     assert!(stdout.contains("Not recorded."));
+    // The HTML keeps the full recorded validator diagnosis as evidence.
+    assert!(stdout.contains("Validator output"));
+    assert!(stdout.contains("/validate/1.tmp"));
     // Backup content never reaches the HTML report.
     assert!(!stdout.contains("TOP-SECRET-CONTENT"));
     // Non-TTY stdout carries no ESC byte.
@@ -201,6 +204,23 @@ fn explicit_text_report_is_human_80_columns_and_hides_refs() {
     assert!(!stdout.contains("CIS package_ufw_installed"));
     assert!(!stdout.contains("Command evidence"));
     assert!(!stdout.contains("ufw status verbose"));
+    // Normal human text keeps a short actionable cause: validator and
+    // rejected settings, the not-installed note, one next step, no raw
+    // validator output, temp paths, config fragments or ISO precision.
+    assert!(flat.contains("[FAIL] high sudo.policy"));
+    assert!(flat.contains("validation incompatible: the host `visudo` validator (visudo-rs) rejects required settings: iolog_dir, log_input, log_output; the file was NOT installed"), "{stdout}");
+    assert!(!stdout.contains("Validator output"));
+    assert!(!stdout.contains("/validate/"));
+    assert!(!stdout.contains("Defaults log_input"));
+    assert!(!stdout.contains("Next:"));
+    assert!(!stdout.contains("2026-02-14T10:15:00Z"));
+    assert_eq!(stdout.matches("next:").count(), 4, "{stdout}");
+    // UFW inactive never reads as an active policy in the human text.
+    assert!(!stdout.contains("ufw policy: active"));
+    assert!(flat.contains("ufw policy check failed: firewall is inactive (Status: inactive)"));
+    // FIXED with warnings does not repeat the generic success message.
+    assert!(!stdout.contains("remediated and verified"));
+    assert!(!stdout.contains("note:"));
     // 80-column limit and no ANSI escapes.
     for line in stdout.lines() {
         assert!(
@@ -238,6 +258,11 @@ fn verbose_text_includes_references_and_stored_evidence() {
     assert!(stdout.contains("final verification:"));
     assert!(stdout.contains("ufw status verbose (exit 0)"));
     assert!(stdout.contains("freshclam (exit 2)"));
+    // Full raw diagnosis and ISO timestamps are available with --verbose.
+    assert!(stdout.contains("Validator output"));
+    assert!(stdout.contains("/validate/1.tmp"));
+    assert!(stdout.contains("Defaults log_input"));
+    assert!(stdout.contains("started 2026-02-14T10:15:00Z"));
     for line in stdout.lines() {
         assert!(line.chars().count() <= 80, "line too long: {line}");
     }
@@ -273,6 +298,11 @@ fn json_report_keeps_compatible_shape_and_strips_backup_contents() {
         .contains("NOT verified"));
     assert!(value["rules"][3]["status"] == "skipped");
     // Historical manifest fields default cleanly in the JSON output.
+    // JSON evidence is unchanged and still carries the raw diagnosis.
+    assert!(value["rules"][1]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Validator output: /tmp/adarga-state/runs/"));
     assert_eq!(value["rules"][1]["checks"].as_array().unwrap().len(), 0);
     assert_eq!(
         value["rules"][1]["post_checks"].as_array().unwrap().len(),
@@ -425,6 +455,25 @@ fn interactive_terminal_defaults_to_text_and_honours_explicit_format() {
     assert!(stdout.contains("adarga run report"), "{stdout}");
     assert!(!stdout.contains("<!DOCTYPE html>"), "{stdout}");
     assert!(!stdout.contains('\u{1b}'));
+    // PTY regression for the observed visudo-rs output: short cause, one
+    // next step, no temp paths, config fragments or raw validator dump.
+    let flat = flatten(&stdout);
+    assert!(
+        flat.contains("visudo-rs) rejects required settings"),
+        "{stdout}"
+    );
+    assert!(flat.contains("the file was NOT installed"), "{stdout}");
+    assert!(!stdout.contains("Validator output"), "{stdout}");
+    assert!(!stdout.contains("/validate/1.tmp"), "{stdout}");
+    assert!(!stdout.contains("Defaults log_input"), "{stdout}");
+    assert!(!stdout.contains("Next:"), "{stdout}");
+    assert!(!stdout.contains("2026-02-14T10:15:00Z"), "{stdout}");
+    assert!(
+        flat.contains("ufw policy check failed: firewall is inactive (Status: inactive)"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("ufw policy: active"), "{stdout}");
+    assert!(!stdout.contains("remediated and verified"), "{stdout}");
 
     // Explicit --format html is respected even on a TTY.
     let command = format!(

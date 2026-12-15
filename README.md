@@ -198,18 +198,21 @@ the run recorded.
   English text that fits 80 columns and never emits ANSI escapes. The
   header carries the run, profile, readable date and clear counts;
   findings are ordered by severity, status and rule name with the
-  recorded cause and a safe read-only next step. `FIXED` rules that
-  carry warnings are highlighted without being counted twice, and no
-  success is inferred beyond the stored evidence.
+  recorded brief cause and a single safe read-only next step. `FIXED`
+  rules that carry warnings are highlighted once without repeating the
+  generic success line, and no success is inferred beyond the stored
+  evidence. Raw validator output, temporary candidate paths, configuration
+  fragments and ISO timestamps stay out of this view.
 - **Redirects and pipes** — keep the historical `html` default.
 - **`--format text|json|html`** — always respected. `json` keeps the
   manifest-compatible machine shape (backup contents stripped).
 - **`--out <path>` without `--format`** — infers `.html`/`.htm`,
   `.txt`/`.text` or `.json` from the extension; any other extension keeps
   the previous `html` default.
-- **`--verbose`** — adds standard references and the full check/command
-  evidence to the text report. They stay out of the default terminal
-  report and are always present in HTML.
+- **`--verbose`** — adds standard references, ISO timestamps and the full
+  check/command evidence (including raw validator output and temporary
+  paths) to the text report. They stay out of the default terminal report
+  and are always present in HTML and JSON.
 - **HTML** — separates *Initial state (audit phase)*, *Changes (apply
   phase)*, *Final verification (verify phase)* and *Warnings (apply
   phase)* with labelled phases; a phase with no stored evidence says
