@@ -231,21 +231,38 @@ jobs:
           [ -z "$MISSING" ] || { echo "FAIL: missing assets:$MISSING" >&2; exit 1; }
 
           echo "--- binary smoke checks"
+          # gh release download does not preserve the executable bit of
+          # uploaded assets; restore it before running the binaries.
+          chmod +x adarga-x86_64-unknown-linux-musl adarga-aarch64-unknown-linux-musl
           ./adarga-x86_64-unknown-linux-musl --version | grep -q "adarga $VERSION" || {
             echo "FAIL: x86_64 binary does not report version $VERSION" >&2; exit 1; }
           # The aarch64 binary runs only when the runner can execute arm64
           # (binfmt); otherwise a correct ELF header is the best available
           # check and a broken cross-build is caught by the checksum
-          # confirmation instead.
-          if ! ./adarga-aarch64-unknown-linux-musl --version | grep -q "adarga $VERSION"; then
+          # confirmation instead. Exit status 126 marks "cannot execute"
+          # (no binfmt or no exec bit); when the binary does run, its
+          # version must match, never just the ELF header.
+          aarch64_rc=0
+          aarch64_out="$(./adarga-aarch64-unknown-linux-musl --version 2>&1)" || aarch64_rc=$?
+          if [ "$aarch64_rc" -eq 0 ] && printf '%s\n' "$aarch64_out" | grep -q "adarga $VERSION"; then
+            :
+          elif [ "$aarch64_rc" -eq 126 ]; then
             file adarga-aarch64-unknown-linux-musl | grep -q "ARM aarch64" || {
               echo "FAIL: aarch64 binary is not an arm64 ELF and does not run" >&2; exit 1; }
+          else
+            echo "FAIL: aarch64 binary ran but does not report version $VERSION (exit $aarch64_rc)" >&2
+            exit 1
           fi
 
           echo "--- .deb checks"
           for deb in adarga_*.deb; do
             dpkg --info "$deb" >/dev/null || { echo "FAIL: $deb is not a valid package" >&2; exit 1; }
-            dpkg-deb --contents "$deb" | grep -q usr/local/bin/adarga || {
+            # Capture the listing instead of piping into grep -q: with
+            # pipefail, grep -q can stop early and SIGPIPE-kill dpkg-deb,
+            # turning a passing check into a false failure.
+            dpkg_contents="$(dpkg-deb --contents "$deb")" || {
+              echo "FAIL: $deb is not a valid package" >&2; exit 1; }
+            grep -q usr/local/bin/adarga <<<"$dpkg_contents" || {
               echo "FAIL: $deb does not install the binary at /usr/local/bin" >&2; exit 1; }
           done
 
