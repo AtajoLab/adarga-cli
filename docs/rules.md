@@ -27,6 +27,7 @@ safe_in_container = true        # default true; false skips the rule inside cont
 rollback_supported = true       # default true; false marks package/service effects
 rollback = "What rollback restores."          # optional free text
 platform = "Ubuntu 22.04 / 24.04 / 26.04"     # optional free text
+preflight = "ssh_access"        # optional; reserved for ssh.hardening (see below)
 
 [refs]
 ens = "op.exp.8"                # ENS RD 311/2022 Anexo II code, or ""
@@ -139,6 +140,42 @@ confirms `synchronized_value` the rule is **skipped** with `skip_message`
 (never reported as a pass of the specific policy); otherwise it **fails**
 with `conflict_message` and the sanitized cause from the probe. A detected
 provider alone is never treated as verified synchronisation.
+
+## Pre-flight safety flow
+
+`preflight = "ssh_access"` is an optional rule field reserved for
+`ssh.hardening` (validation rejects it on any other rule id). It guards the
+rule against locking the operator out of the host:
+
+- It runs **before** the rule's mutating actions and only on mutating
+  routes (`apply` without `--dry-run`); `audit` and `apply --dry-run` stay
+  read-only and never invoke it.
+- It fails closed. On every mutating route, including non-interactive runs
+  (`--yes`, `--only`, `--non-interactive`, no TTY), the rule is not applied
+  — no drop-in written, no sshd reload — unless the operator selected a
+  non-root account with sudo, that account has a usable public key, the
+  effective OpenSSH configuration (`sshd -T`) allows public key
+  authentication, the effective `AuthorizedKeysFile` can be resolved (`none`
+  or unsupported expansions fail closed instead of guessing a default), and
+  `AllowUsers` does not exclude the account (also checked against
+  `[ssh] allow_users`; an `account@origin` entry is not accepted by name
+  alone because adarga cannot validate the origin). The operator must also
+  explicitly confirm a new key-only, non-multiplexed SSH session plus sudo
+  from another terminal.
+- Interactive `apply` guides the flow: account selection, reusing an existing
+  public key, or showing how to enroll one (`ssh-copy-id` from the client or
+  explicit console commands run as the account itself). adarga never installs
+  keys as root and never chmods account-controlled directories; it only reads
+  the effective authorized keys file to check for a usable public key. When
+  the key is not ready the operator can skip the rule or cancel the run; the
+  verification command is printed before the confirmation question.
+- Non-interactive runs pass `--ssh-access-user <account>` and
+  `--ssh-access-confirmed`; the confirmation is a human statement, because
+  adarga cannot verify a remote login itself.
+- After the reload, repeat the verification from another terminal before
+  closing the original session; recovery on failure is `adarga rollback
+  --run <run-id>` from the provider console (or removing the drop-in and
+  reloading sshd by hand).
 
 ## Templates
 

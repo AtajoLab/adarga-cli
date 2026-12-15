@@ -13,7 +13,10 @@ use crate::journal::{
     self, CheckEvidence, CommandEvidence, FileBackup, RuleRecord, RuleStatus, RunRecord, ServiceOp,
 };
 use crate::render::{render, render_when};
-use crate::rule::{Action, Check, CommandExpect, FailurePolicy, Rule, RuleGuard, ValidateMode};
+use crate::rule::{
+    Action, Check, CommandExpect, FailurePolicy, Preflight, Rule, RuleGuard, ValidateMode,
+};
+use crate::ssh_access;
 use crate::system::{CommandOutput, System, SystemError};
 use serde::Serialize;
 
@@ -127,7 +130,7 @@ pub fn selected_rule_ids(
 }
 
 /// Options for an apply run.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ApplyOptions {
     pub profile_name: String,
     /// Dry-run: render the plan only, mutate nothing.
@@ -137,6 +140,10 @@ pub struct ApplyOptions {
     pub only: Option<Vec<String>>,
     /// State root (`/var/lib/adarga`).
     pub state_root: String,
+    /// Explicit operator confirmation for the `ssh_access` pre-flight
+    /// (rule `ssh.hardening`). Absent or unconfirmed fails closed on every
+    /// mutating route; dry-run ignores it.
+    pub ssh_access: Option<ssh_access::SshAccessConfirmation>,
 }
 
 /// Result of an apply run.
@@ -2137,6 +2144,28 @@ pub fn apply_with_progress(
             });
             records.push(record);
             continue;
+        }
+
+        // Pre-flight safety flow: rules that can lock the operator out
+        // (ssh.hardening) require proof of working key access before any
+        // mutating action, on every mutating route including
+        // non-interactive runs. Fail closed: no drop-in, no reload. The
+        // dry-run branch above already continued, so planning stays
+        // read-only and unchanged.
+        if rule.preflight == Some(Preflight::SshAccess) {
+            if let Err(message) = ssh_access::enforce(system, &params, options.ssh_access.as_ref())
+            {
+                record.status = RuleStatus::Failed;
+                record.message = format!("ssh access pre-flight failed: {message}");
+                emit(progress, {
+                    ProgressEvent::RuleDone {
+                        rule_id: record.id.clone(),
+                        status: record.status,
+                    }
+                });
+                records.push(record);
+                continue;
+            }
         }
 
         emit(progress, {

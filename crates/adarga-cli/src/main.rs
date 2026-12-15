@@ -15,6 +15,7 @@ use clap_complete::{generate, Shell};
 use include_dir::{include_dir, Dir};
 
 mod doctor;
+mod ssh_flow;
 mod tui;
 mod ui;
 mod update;
@@ -85,7 +86,10 @@ enum Commands {
     /// Without --dry-run the command first audits the profile, shows the
     /// non-compliant rules as an interactive checklist and applies only the
     /// confirmed selection. Non-interactive terminals require --only or
-    /// --yes.
+    /// --yes. Applying ssh.hardening also requires the ssh access pre-flight:
+    /// interactive runs guide choosing a non-root sudo account, a public key
+    /// and the key-only SSH test; non-interactive runs fail safely without
+    /// --ssh-access-user and --ssh-access-confirmed.
     Apply {
         /// Profile to apply.
         #[arg(long, default_value = "base")]
@@ -102,6 +106,16 @@ enum Commands {
         /// Fail instead of showing the interactive checklist on a TTY.
         #[arg(long)]
         non_interactive: bool,
+        /// Non-root account with sudo whose key-only SSH access was
+        /// verified before sshd is hardened. Required with
+        /// --ssh-access-confirmed for non-interactive ssh.hardening apply.
+        #[arg(long)]
+        ssh_access_user: Option<String>,
+        /// Explicitly confirms that a NEW key-only, non-multiplexed SSH
+        /// session plus sudo was verified for --ssh-access-user. This is a
+        /// human confirmation: adarga cannot verify a remote login itself.
+        #[arg(long)]
+        ssh_access_confirmed: bool,
         /// Path to the host configuration TOML.
         #[arg(long)]
         config: Option<PathBuf>,
@@ -730,6 +744,8 @@ fn run(cli: &Cli) -> Result<i32> {
             yes,
             only,
             non_interactive,
+            ssh_access_user,
+            ssh_access_confirmed,
             config,
             rules_dir,
         } => {
@@ -760,11 +776,13 @@ fn run(cli: &Cli) -> Result<i32> {
 
             if *dry_run {
                 // Dry-run skips the selection step and prints the plan only.
+                // It stays read-only: no pre-flight prompts, no guard.
                 let options = adarga_core::ApplyOptions {
                     profile_name: profile.clone(),
                     dry_run: true,
                     only: (!only.is_empty()).then(|| only.clone()),
                     state_root: cli.state_root.clone(),
+                    ssh_access: None,
                 };
                 let outcome = adarga_core::apply(
                     &system,
@@ -797,15 +815,75 @@ fn run(cli: &Cli) -> Result<i32> {
                 return Ok(EXIT_OK);
             }
 
-            let Some(ids) = select_rules_to_apply(&audit_outcome, only, *yes, *non_interactive)?
+            let Some(mut ids) =
+                select_rules_to_apply(&audit_outcome, only, *yes, *non_interactive)?
             else {
                 return Ok(EXIT_OK);
             };
+
+            // ssh access pre-flight: no file is written and sshd is not
+            // reloaded until a non-root sudo account with a usable public
+            // key is confirmed by the operator from another terminal.
+            let mut ssh_access: Option<adarga_core::SshAccessConfirmation> = None;
+            if let Some(rule) = workspace.rules.iter().find(|rule| {
+                ids.contains(&rule.id) && rule.preflight == Some(adarga_core::Preflight::SshAccess)
+            }) {
+                let params = adarga_core::resolve_params(
+                    &rule.params,
+                    resolved.rule_params.get(&rule.id),
+                    &workspace.config,
+                );
+                if *ssh_access_confirmed || ssh_access_user.is_some() {
+                    // Explicit flags: the engine still verifies the local
+                    // requirements and fails closed when they are missing.
+                    ssh_access = Some(adarga_core::SshAccessConfirmation {
+                        account: ssh_access_user.clone(),
+                        verified: *ssh_access_confirmed,
+                    });
+                } else if !*non_interactive
+                    && std::io::stdin().is_terminal()
+                    && std::io::stdout().is_terminal()
+                {
+                    let mut prompter = ssh_flow::DialoguerPrompter;
+                    match adarga_core::ssh_access::run_interactive_flow(
+                        &system,
+                        &params,
+                        &mut prompter,
+                    )
+                    .map_err(|e| anyhow!("ssh access pre-flight failed: {e}"))?
+                    {
+                        adarga_core::PreflightOutcome::Approved(confirmation) => {
+                            ssh_access = Some(confirmation);
+                        }
+                        adarga_core::PreflightOutcome::SkipRule => {
+                            ids.retain(|id| id != &rule.id);
+                            println!(
+                                "Skipping `{}` for now; applying the remaining rules.",
+                                rule.id
+                            );
+                            if ids.is_empty() {
+                                println!("Nothing else selected. Nothing was applied.");
+                                return Ok(EXIT_OK);
+                            }
+                        }
+                        adarga_core::PreflightOutcome::Cancelled => {
+                            println!("Cancelled. Nothing was applied.");
+                            return Ok(EXIT_OK);
+                        }
+                    }
+                } else {
+                    eprintln!(
+                        "`{}` needs explicit verification of key-only SSH access: pass --ssh-access-user <account> --ssh-access-confirmed after testing from another terminal.",
+                        rule.id
+                    );
+                }
+            }
             let options = adarga_core::ApplyOptions {
                 profile_name: profile.clone(),
                 dry_run: false,
                 only: Some(ids),
                 state_root: cli.state_root.clone(),
+                ssh_access,
             };
             // Per-rule progress (rule name, plan / act / verify phases)
             // while the engine runs — only on a TTY.
@@ -856,6 +934,16 @@ fn run(cli: &Cli) -> Result<i32> {
             println!();
             let counts = adarga_core::count_statuses(&outcome.records);
             println!("{}", ui::records::status_summary_line(&counts, &ctx));
+            // The result table shows failing checks, not the rule message; the
+            // ssh_access pre-flight reason must stay visible to the operator.
+            for record in &outcome.records {
+                if let Some(reason) = record
+                    .message
+                    .strip_prefix("ssh access pre-flight failed: ")
+                {
+                    println!("\n{} pre-flight: {reason}", record.id);
+                }
+            }
             if let Some(run_id) = &outcome.run_id {
                 println!("Run journal: {}/runs/{run_id}", cli.state_root);
                 println!("Evidence: adarga report --run {run_id}");
@@ -1176,6 +1264,21 @@ ip_forward_off = true
                     }
                     _ => {}
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn ssh_hardening_uses_the_ssh_access_preflight_only() {
+        let rules = load_embedded_rules().unwrap();
+        let ssh_rule = rules
+            .iter()
+            .find(|rule| rule.id == "ssh.hardening")
+            .expect("ssh.hardening rule present");
+        assert_eq!(ssh_rule.preflight, Some(adarga_core::Preflight::SshAccess));
+        for rule in &rules {
+            if rule.id != "ssh.hardening" {
+                assert_eq!(rule.preflight, None, "rule {} must not opt in", rule.id);
             }
         }
     }

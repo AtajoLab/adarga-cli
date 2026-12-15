@@ -91,6 +91,10 @@ pub fn spawn_engine_task(
                     dry_run: false,
                     only: Some(ids),
                     state_root: ctx.state_root.clone(),
+                    // The panel has no guided pre-flight prompt; the engine
+                    // fails ssh.hardening closed here and points the operator
+                    // to `adarga apply`, which runs the guided flow.
+                    ssh_access: None,
                 };
                 adarga_core::apply_with_progress(
                     &system,

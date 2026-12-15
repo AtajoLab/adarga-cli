@@ -355,6 +355,17 @@ pub struct Apply {
     pub actions: Vec<Action>,
 }
 
+/// Optional pre-flight safety flow that must succeed before the rule's
+/// mutating actions run (enforced on every mutating route, including
+/// non-interactive runs; dry-run and audit never trigger it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Preflight {
+    /// Prove that a non-root account with sudo can still log in with a
+    /// public key before root and password SSH access are disabled.
+    SshAccess,
+}
+
 /// A declarative hardening rule.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -401,6 +412,10 @@ pub struct Rule {
     /// Free-text platform notes (e.g. supported Ubuntu releases).
     #[serde(default)]
     pub platform: Option<String>,
+    /// Pre-flight safety flow required before mutating actions. Reserved
+    /// for rules that can lock the operator out of the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight: Option<Preflight>,
 }
 
 fn default_root() -> String {
@@ -536,6 +551,27 @@ impl Rule {
         if let Some(rollback) = &self.rollback {
             if rollback.trim().is_empty() {
                 return Err(RuleError::new(&self.id, "rollback note must not be empty"));
+            }
+        }
+        if let Some(preflight) = &self.preflight {
+            // The pre-flight flows are hand-written safeguards; keep them
+            // bound to the rule they protect so no other rule inherits
+            // behaviour it was never audited for.
+            match preflight {
+                Preflight::SshAccess => {
+                    if self.id != "ssh.hardening" {
+                        return Err(RuleError::new(
+                            &self.id,
+                            "preflight `ssh_access` is reserved for rule `ssh.hardening`",
+                        ));
+                    }
+                    if self.apply.is_none() {
+                        return Err(RuleError::new(
+                            &self.id,
+                            "preflight `ssh_access` requires an apply block",
+                        ));
+                    }
+                }
             }
         }
         Ok(())
