@@ -503,7 +503,11 @@ A version is produced automatically from merged pull requests:
    `SHA256SUMS`, attaches all of them to the GitHub Release (re-running for
    the same tag updates the same release, never duplicating), and pushes a
    minimal container image to `ghcr.io/atajolab/adarga-cli` tagged with both
-   the version (e.g. `0.1.1`) and `latest`.
+   the version (e.g. `0.1.1`) and `latest`. While the workflow runs, the
+   release stays a **draft** without public files; it is published only at
+   the end, after every asset (binaries, `.deb` packages, `SHA256SUMS`,
+   `install.sh`) is validated, and only the highest released version may
+   claim the `latest` container tag.
 
 A tag created by release-please with the built-in `GITHUB_TOKEN` does
 not start other workflows through `on: push` (GitHub prevents workflow
