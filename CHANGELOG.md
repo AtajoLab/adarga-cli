@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0](https://github.com/AtajoLab/adarga-cli/compare/v0.3.0...v0.4.0) (2026-12-15)
+
+
+### Features
+
+* **report:** human terminal text report and phased HTML ([076c04a](https://github.com/AtajoLab/adarga-cli/commit/076c04a9e8e6db61fa731ac7e0ad1fb4e1c48227))
+
+
+### Bug Fixes
+
+* human report and correct UFW, sudo, ClamAV and time sync remediation ([89da967](https://github.com/AtajoLab/adarga-cli/commit/89da967f2bff918df17544565e8c46d3fdb3b8da))
+* **report:** condense human text causes and hide raw diagnostics ([e828474](https://github.com/AtajoLab/adarga-cli/commit/e828474720616f53c5db138f7d443f42bd6a15fb))
+* **rules:** correct UFW, sudo, ClamAV and time sync remediation ([a16d171](https://github.com/AtajoLab/adarga-cli/commit/a16d1711e3578c6322036d9e89d2135460c3af76))
+
 ## [0.3.0](https://github.com/AtajoLab/adarga-cli/compare/v0.2.0...v0.3.0) (2026-12-14)
 
 
